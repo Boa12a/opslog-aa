@@ -10185,6 +10185,15 @@ h3{font-size:15px;font-weight:700;margin-bottom:8px}
 #drawer .dGroupLabel{padding:14px 18px 6px;font-size:11px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
 #drawer .dItem{display:block;width:100%;text-align:left;background:none;padding:11px 18px 11px 30px;font-size:14px;font-weight:600;color:var(--ink);border-radius:0}
 #drawer .dItem.on{background:#EDF6F5;color:var(--teal-d);font-weight:700}
+#drawer .dGroupHead{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;background:none;padding:13px 18px 9px;font-size:11px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;border-radius:0}
+#drawer .dGroupHead .dArrow{transition:transform .15s;font-size:12px}
+#drawer .dGroupHead.open .dArrow{transform:rotate(90deg)}
+#drawer .dGroupBody{display:none}
+#drawer .dGroupBody.open{display:block}
+#subTabs{max-width:960px;margin:0 auto;padding:10px 14px 0;display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+#subTabs.hidden{display:none}
+#subTabs button{flex:0 0 auto;white-space:nowrap;padding:8px 14px;font-size:13px;font-weight:700;border-radius:999px;background:var(--surface);color:var(--ink);border:1px solid var(--line)}
+#subTabs button.on{background:var(--teal-d);color:#fff;border-color:var(--teal-d)}
 main{max-width:960px;margin:0 auto;padding:16px 14px 80px}
 
 /* Cards & badges */
@@ -10348,6 +10357,7 @@ table.calGrid .calSelect{width:100%;padding:2px 0;font-size:11px;font-weight:700
       <button class="dItem" style="color:var(--red)" onclick="doLogout()">Keluar</button>
     </div>
   </div>
+  <div id="subTabs" class="hidden"></div>
   <main id="main"></main>
 </div>
 <div id="nav" class="hidden"></div>
@@ -10665,7 +10675,7 @@ async function init(){
   let lastPage = 'dashboard';
   try{ lastPage = localStorage.getItem('lastPage') || 'dashboard'; }catch(e){}
   go(lastPage);
-  dscCekTertunda(); // kabari bila ada teguran/konfirmasi yang menunggu karyawan ini
+  dscCekTertunda(); // kabari bila ada teguran/meeting/konfirmasi yang menunggu pengguna ini
   // Cek versi aplikasi: sekali sekarang, lalu berkala tiap 2 menit, dan
   // setiap kali tab/app ini dibuka lagi (kembali dari background).
   checkAppVersion();
@@ -10710,17 +10720,67 @@ function buildNav(){
   grupSdm.push(['kuishist','Riwayat Kuis']); // terbuka untuk semua role -- dulu staff sama sekali tidak punya akses menu kuis
   if(isHrdOrMgr()) grupSdm.push(['pengumuman','Pengumuman'],['hrd','HRD'],['users','Pengguna']);
 
-  window._navGroups = {Operasional:grupOperasional, Pengadaan:grupPengadaan, SDM:grupSdm};
+  window._navGroups = {Operasional:grupOperasional, Pengadaan:grupPengadaan, SDM:grupSdm}; // daftar mentah per peran (sumber kebenaran visibilitas)
   window._navTop = top;
 
+  // ---- Pengelompokan tampilan. Visibilitas per peran TETAP dari daftar di atas;
+  // pohon ini hanya menyusun ulang tampilannya. Menu yang tidak tercantum di pohon
+  // otomatis masuk grup "Lainnya", jadi tidak mungkin hilang diam-diam.
+  const labelOf = {}; const vis = new Set();
+  [grupOperasional, grupPengadaan, grupSdm].forEach(arr=>arr.forEach(([k,l])=>{ labelOf[k]=l; vis.add(k); }));
+  const NAV_TREE = [
+    ['Operasional', [['Log & Checklist',['log','checklist']], ['Aset & Perbaikan',['tiket','aset','mtc']], ['Pengadaan',['pengadaan','katalog']], ['Rekap Bulanan',['rekap']], ['Catat Treatment',['treatment']]]],
+    ['Tim & Kehadiran', [['Jadwal Kerja',['jadwal']], ['Tenaga Harian (DW)',['dw']], ['Pengajuan',['lembur','cuti']], ['Rekap Absensi',['rekapind','kalabsen']]]],
+    ['Pembinaan', [['Tugas',['tugas']], ['Meeting & Teguran',['disiplin']], ['Kuis',['quiz','kuishist']], ['Pengumuman',['pengumuman']]]],
+    ['Admin', [['HRD',['hrd']], ['Pengguna',['users']]]]
+  ];
+  const used = new Set(); const tree = [];
+  NAV_TREE.forEach(([gl, ents])=>{
+    const out = [];
+    ents.forEach(([el, keys])=>{
+      const m = keys.filter(k=>vis.has(k)); m.forEach(k=>used.add(k));
+      if(m.length) out.push({label:(keys.length===1 || m.length>1) ? el : labelOf[m[0]], keys:m});
+    });
+    if(out.length) tree.push({label:gl, entries:out});
+  });
+  const orphan = [...vis].filter(k=>!used.has(k));
+  if(orphan.length) tree.push({label:'Lainnya', entries:orphan.map(k=>({label:labelOf[k], keys:[k]}))});
+  window._navTree = tree; window._navLabel = labelOf;
+  window._navGroupOf = {}; window._navEntryOf = {};
+  tree.forEach((g,gi)=>g.entries.forEach(e=>e.keys.forEach(k=>{ window._navGroupOf[k]=gi; window._navEntryOf[k]=e; })));
+
   $('drawerTop').innerHTML = top.map(([k,l])=>`<button id="nav-${k}" onclick="go('${k}')">${l}</button>`).join('');
+  let saved = []; try{ saved = JSON.parse(localStorage.getItem('navOpen')||'[]'); }catch(e){}
   let gh = '';
-  Object.entries(window._navGroups).forEach(([label, items])=>{
-    if(!items.length) return;
-    gh += `<div class="dGroupLabel">${label}</div>`;
-    gh += items.map(([k,l])=>`<button class="dItem" id="nav-${k}" onclick="go('${k}')">${l}</button>`).join('');
+  tree.forEach((g,gi)=>{
+    const open = saved.includes(g.label);
+    gh += `<button class="dGroupHead${open?' open':''}" id="grp-${gi}" onclick="navToggleGroup(${gi})"><span>${esc(g.label)}</span><span class="dArrow">▸</span></button>`;
+    gh += `<div class="dGroupBody${open?' open':''}" id="grpb-${gi}">`;
+    gh += g.entries.map(e=>`<button class="dItem" id="nav-${e.keys[0]}" data-keys="${e.keys.join(',')}" onclick="go('${e.keys[0]}')">${esc(e.label)}</button>`).join('');
+    gh += `</div>`;
   });
   $('drawerGroups').innerHTML = gh;
+}
+const NAV_TAB_LABEL = {pengadaan:'Permintaan', katalog:'Katalog Barang', quiz:'Kuis', kuishist:'Riwayat', lembur:'Lembur', cuti:'Cuti & Sakit', rekapind:'Rekap Individu', kalabsen:'Kalender Absensi'};
+function navSetOpen(gi, open){
+  const h=$('grp-'+gi), b=$('grpb-'+gi); if(!h||!b) return;
+  h.classList.toggle('open',open); b.classList.toggle('open',open);
+  try{
+    const names = (window._navTree||[]).filter((g,i)=>$('grp-'+i)?.classList.contains('open')).map(g=>g.label);
+    localStorage.setItem('navOpen', JSON.stringify(names));
+  }catch(e){}
+}
+function navToggleGroup(gi){ const b=$('grpb-'+gi); if(b) navSetOpen(gi, !b.classList.contains('open')); }
+// Dipanggil go() sebelum halaman dirender: buka grup halaman ini + tampilkan baris tab.
+// Hanya mengubah drawer dan #subTabs; tidak menyentuh #main atau variabel `page`.
+function navSync(p){
+  const gi = (window._navGroupOf||{})[p]; if(gi!=null) navSetOpen(gi,true);
+  const st = $('subTabs'); if(!st) return;
+  const e = (window._navEntryOf||{})[p];
+  if(e && e.keys.length>1){
+    st.innerHTML = e.keys.map(k=>`<button class="${k===p?'on':''}" onclick="go('${k}')">${esc(NAV_TAB_LABEL[k]||window._navLabel[k]||k)}</button>`).join('');
+    st.classList.remove('hidden');
+  } else { st.innerHTML=''; st.classList.add('hidden'); }
 }
 /* =====================================================================
    MODUL MEETING, TEGURAN & PENGAKUAN (Opslog)
@@ -10774,11 +10834,18 @@ async function dscLoadSet(){
 // Dipanggil sekali setelah login: kabari karyawan bila ada yang menunggu mereka.
 async function dscCekTertunda(){
   try{
+    const hari = today(), besok = dscAddDays(hari,1), info = [];
     const a = await db.from('disc_teguran').select('id',{count:'exact',head:true}).eq('staff_id',me.id).eq('status','menunggu_pengakuan');
+    if(!a.error && a.count) info.push(`${a.count} teguran menunggu pengakuan`);
     const b = await db.from('disc_meeting_peserta').select('id, disc_meetings!inner(jenis,status)').eq('staff_id',me.id).is('konfirmasi_at',null)
-      .eq('disc_meetings.jenis','sosialisasi').eq('disc_meetings.status','terkirim');
-    const n1 = a.error ? 0 : (a.count||0), n2 = b.error ? 0 : (b.data||[]).length;
-    if(n1+n2>0) toast(`Ada ${n1?n1+' teguran menunggu pengakuan':''}${n1&&n2?' dan ':''}${n2?n2+' sosialisasi menunggu konfirmasi':''} di menu Meeting & Teguran`);
+      .eq('hadir','hadir').eq('disc_meetings.jenis','sosialisasi').eq('disc_meetings.status','selesai');
+    if(!b.error && (b.data||[]).length) info.push(`${b.data.length} sosialisasi menunggu konfirmasi`);
+    const c = await db.from('disc_meeting_peserta').select('id, disc_meetings!inner(status,tanggal)').eq('staff_id',me.id)
+      .eq('disc_meetings.status','dijadwalkan').gte('disc_meetings.tanggal',hari).lte('disc_meetings.tanggal',besok);
+    if(!c.error && (c.data||[]).length) info.push(`${c.data.length} meeting hari ini atau besok`);
+    const d = await db.from('disc_meetings').select('id',{count:'exact',head:true}).eq('created_by',me.id).eq('status','dijadwalkan').lt('tanggal',hari);
+    if(!d.error && d.count) info.push(`${d.count} meeting Anda belum diisi hasilnya`);
+    if(info.length) toast('Meeting & Teguran: '+info.join(', '));
   }catch(e){ /* diam: modul mungkin belum diaktifkan */ }
 }
 
@@ -10811,8 +10878,11 @@ async function dscRiwayat(){
     dscQ(db.from('disc_meeting_peserta').select('*, disc_meetings(*)').eq('staff_id',me.id)),
     dscQ(db.from('disc_sp').select('*').eq('staff_id',me.id).eq('status','terbit').order('tanggal_terbit',{ascending:false}))
   ]);
-  const meets = pes.filter(p=>p.disc_meetings && p.disc_meetings.status==='terkirim')
-    .sort((a,b)=>b.disc_meetings.tanggal.localeCompare(a.disc_meetings.tanggal));
+  const hariIni0 = today();
+  const semuaMeet = pes.filter(p=>p.disc_meetings);
+  const undangan = semuaMeet.filter(p=>p.disc_meetings.status==='dijadwalkan' && p.disc_meetings.tanggal>=hariIni0)
+    .sort((a,b)=>a.disc_meetings.tanggal.localeCompare(b.disc_meetings.tanggal));
+  const meets = semuaMeet.filter(p=>!undangan.includes(p)).sort((a,b)=>b.disc_meetings.tanggal.localeCompare(a.disc_meetings.tanggal));
   const hariIni = today();
   const aktif = teg.filter(t=>['diakui','diakui_saksi'].includes(t.status) && t.pantau_selesai && t.pantau_selesai>=hariIni);
   let h = '';
@@ -10833,12 +10903,18 @@ async function dscRiwayat(){
       <b>${esc(s.tingkat.replace('_',' '))}</b> · terbit ${dscTgl(s.tanggal_terbit)} · berlaku sampai ${dscTgl(s.berlaku_sampai)}
       <div class="small muted">${esc(s.alasan)}</div></div>`).join('') + `</div>`;
   }
+  if(undangan.length){
+    h += `<div class="card" style="background:#EFF6FF;border-color:#BFDBFE"><b>Undangan meeting</b>` + undangan.map(p=>{ const m = p.disc_meetings;
+      return `<div class="row" style="justify-content:space-between;padding:8px 0;border-top:1px solid var(--line)">
+        <div><b>${esc(m.judul)}</b><div class="small muted">${dscTgl(m.tanggal)}${m.jam_mulai?' · '+m.jam_mulai.slice(0,5):''}${m.tempat?' · '+esc(m.tempat):''}</div></div>
+        <button class="btn btn-ghost btn-sm" onclick="dscBukaMeeting(${m.id})">Buka</button></div>`; }).join('') + `</div>`;
+  }
   h += `<div class="card"><b>Meeting yang saya ikuti</b>`;
   h += meets.length ? meets.map(p=>{ const m = p.disc_meetings;
-    const perlu = m.jenis==='sosialisasi' && !p.konfirmasi_at && p.hadir==='hadir';
+    const perlu = m.jenis==='sosialisasi' && m.status==='selesai' && !p.konfirmasi_at && p.hadir==='hadir';
     return `<div class="row" style="justify-content:space-between;padding:8px 0;border-top:1px solid var(--line)">
       <div><b>${esc(m.judul)}</b> · ${dscTgl(m.tanggal)}<div class="small muted">${DSC_JENIS_MEETING[m.jenis]||''}</div></div>
-      <div class="row" style="gap:6px">${perlu?dscTag('Perlu konfirmasi','#FEF3C7','#92400E'):''}<button class="btn btn-ghost btn-sm" onclick="dscBukaMeeting(${m.id})">Buka</button></div></div>`; }).join('')
+      <div class="row" style="gap:6px">${perlu?dscTag('Perlu konfirmasi','#FEF3C7','#92400E'):''}${dscMBadge(m.status)}<button class="btn btn-ghost btn-sm" onclick="dscBukaMeeting(${m.id})">Buka</button></div></div>`; }).join('')
     : `<p class="muted small">Belum ada.</p>`;
   h += `</div>`;
   $('dscBody').innerHTML = h;
@@ -10867,101 +10943,179 @@ function dscPembSimpan(btn){ dscBusy(btn, async()=>{
   closeModal(); toast('Tersimpan'); dscRenderTab();
 }); }
 
-/* ---------- Daftar meeting ---------- */
+/* ---------- Meeting: dijadwalkan -> selesai | dibatalkan ---------- */
+const DSC_MSTAT = {
+  dijadwalkan:{l:'Dijadwalkan',c:'#DBEAFE',t:'#1E40AF'},
+  selesai:{l:'Selesai',c:'#DCFCE7',t:'#166534'},
+  dibatalkan:{l:'Dibatalkan',c:'#F3F4F6',t:'#6B7280'}
+};
+const dscMBadge = s => DSC_MSTAT[s] ? `<span class="badge" style="background:${DSC_MSTAT[s].c};color:${DSC_MSTAT[s].t}">${DSC_MSTAT[s].l}</span>` : '';
+const dscHadirLabel = h => ({diundang:'diundang',hadir:'hadir',izin:'izin',absen:'tidak hadir'}[h]||h);
+const dscMTerlambat = m => m.status==='dijadwalkan' && m.tanggal < today();   // tanggal lewat, hasil belum diisi
+const dscMBelumBisaSelesai = m => m.tanggal > today();
+
 async function dscDaftarMeeting(){
-  const rows = await dscQ(db.from('disc_meetings').select('*').order('tanggal',{ascending:false}).order('id',{ascending:false}).limit(200));
-  let h = `<div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px">
-    <div class="small muted">${isMgr()?'Semua meeting.':'Meeting yang Anda buat.'}</div>
-    <button class="btn btn-teal btn-sm" onclick="dscMeetingForm()">+ Meeting baru</button></div>`;
-  h += rows.length ? rows.map(m=>`<div class="card" style="padding:12px 14px"><div class="row" style="justify-content:space-between;gap:8px">
-      <div><b>${esc(m.judul)}</b><div class="small muted">${dscTgl(m.tanggal)} · ${DSC_JENIS_MEETING[m.jenis]||''} ${dscDeptTag(m.department)} · oleh ${esc(dscNama(m.created_by))}</div></div>
-      <div class="row" style="gap:6px">${m.status==='draf'?dscBadge('draf'):''}<button class="btn btn-ghost btn-sm" onclick="dscBukaMeeting(${m.id})">Buka</button></div></div></div>`).join('')
-    : `<div class="card"><p class="muted">Belum ada meeting.</p></div>`;
-  $('dscBody').innerHTML = h;
+  const rows = await dscQ(db.from('disc_meetings').select('*').order('tanggal',{ascending:false}).order('id',{ascending:false}).limit(300));
+  window._dscMtRows = rows;
+  const telat = rows.filter(dscMTerlambat).length;
+  $('dscBody').innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+      <div class="row" style="gap:8px;flex-wrap:wrap"><select id="mfStat" onchange="dscMtIsi()">
+        <option value="">Semua status</option><option value="dijadwalkan">Dijadwalkan</option><option value="telat">Hasil belum diisi</option>
+        <option value="selesai">Selesai</option><option value="dibatalkan">Dibatalkan</option></select>
+        <span class="small muted">${isMgr()?'Semua meeting.':'Meeting yang Anda buat.'}</span></div>
+      <button class="btn btn-teal btn-sm" onclick="dscMeetingForm()">+ Jadwalkan meeting</button></div>
+    ${telat?`<div class="card" style="background:#FEE2E2;border-color:#FCA5A5;padding:10px 14px"><span class="small"><b>${telat} meeting</b> sudah lewat tanggalnya tetapi hasilnya belum diisi.</span></div>`:''}
+    <div id="dscMtList"></div>`;
+  dscMtIsi();
 }
-function dscPesertaKandidat(dept){
+function dscMtIsi(){
+  const f = $('mfStat')?.value || '';
+  const rows = (window._dscMtRows||[]).filter(m=>!f || (f==='telat' ? dscMTerlambat(m) : m.status===f));
+  $('dscMtList').innerHTML = rows.length ? rows.map(m=>`<div class="card" style="padding:12px 14px"><div class="row" style="justify-content:space-between;gap:8px">
+      <div><b>${esc(m.judul)}</b><div class="small muted">${dscTgl(m.tanggal)}${m.jam_mulai?' · '+m.jam_mulai.slice(0,5):''} · ${DSC_JENIS_MEETING[m.jenis]||''} ${dscDeptTag(m.department)}${m.meeting_sebelumnya?' · lanjutan':''} · oleh ${esc(dscNama(m.created_by))}</div></div>
+      <div class="row" style="gap:6px">${dscMTerlambat(m)?dscTag('Hasil belum diisi','#FEE2E2','#B91C1C'):''}${dscMBadge(m.status)}<button class="btn btn-ghost btn-sm" onclick="dscBukaMeeting(${m.id})">Buka</button></div></div></div>`).join('')
+    : `<div class="card"><p class="muted">Tidak ada meeting.</p></div>`;
+}
+function dscPesertaKandidat(dept, jenis){
   const a = profilesCache.filter(p=>p.active && p.id!==me.id && p.role!=='kiosk');
-  if(me.role==='spv') return a.filter(p=>p.role==='staff' && p.department===me.department);
+  if(me.role==='spv'){
+    if(jenis==='sosialisasi' && me.department==='HRD') return a;   // SPV HRD: sosialisasi lintas departemen
+    return a.filter(p=>p.role==='staff' && p.department===me.department);
+  }
   return dept ? a.filter(p=>p.department===dept || ['manager','owner'].includes(p.role)) : a;
 }
-async function dscMeetingForm(id){
-  let m = null, peserta = [];
+
+/* Form jadwal. id = ubah jadwal; pre = {sebelumnya, judul, jenis, dept, pembahasan, peserta[]} untuk meeting lanjutan */
+async function dscMeetingForm(id, pre){
+  let m = null, peserta = [], prev = null;
   if(id){ m = (await dscQ(db.from('disc_meetings').select('*').eq('id',id)))[0];
-    peserta = await dscQ(db.from('disc_meeting_peserta').select('*').eq('meeting_id',id)); }
-  const v = k => esc(m?.[k] ?? '');
-  const dept = m ? m.department : (me.role==='spv' ? me.department : '');
-  const deptOpts = me.role==='spv' ? `<option value="${me.department}">${esc(ALL_STAFF_DEPTS[me.department]?.label||me.department)}</option>`
-    : `<option value="">Lintas departemen</option>` + Object.entries(ALL_STAFF_DEPTS).map(([k,x])=>`<option value="${k}" ${dept===k?'selected':''}>${esc(x.label)}</option>`).join('');
-  window._dscMtId = id || null;
-  openModal(`<div class="mhead"><h3>${id?'Ubah draf meeting':'Meeting baru'}</h3><button onclick="closeModal()">✕</button></div>
+    if(!m || m.status!=='dijadwalkan'){ toast('Hanya meeting yang masih dijadwalkan yang bisa diubah'); return; }
+    peserta = await dscQ(db.from('disc_meeting_peserta').select('staff_id').eq('meeting_id',id)); }
+  const sebelumnyaId = m ? m.meeting_sebelumnya : (pre?.sebelumnya || null);
+  if(sebelumnyaId){ try{ prev = (await dscQ(db.from('disc_meetings').select('*').eq('id',sebelumnyaId)))[0]; }catch(e){} }
+  const v = k => esc((m ? m[k] : pre?.[k]) ?? '');
+  const jenis = m?.jenis || pre?.jenis || 'operasional';
+  const dept = m ? m.department : (pre ? pre.dept : (me.role==='spv' ? me.department : ''));
+  const lintasOk = isMgr() || (me.role==='spv' && me.department==='HRD');
+  const deptOpts = (me.role==='spv' ? `<option value="${me.department}" ${dept===me.department?'selected':''}>${esc(ALL_STAFF_DEPTS[me.department]?.label||me.department)}</option>${lintasOk?`<option value="" ${!dept?'selected':''}>Lintas departemen (khusus sosialisasi)</option>`:''}`
+    : `<option value="" ${!dept?'selected':''}>Lintas departemen</option>` + Object.entries(ALL_STAFF_DEPTS).map(([k,x])=>`<option value="${k}" ${dept===k?'selected':''}>${esc(x.label)}</option>`).join(''));
+  window._dscMtId = id || null; window._dscMtPrev = sebelumnyaId || null;
+  window._dscPesertaAwal = new Set(id ? peserta.map(p=>p.staff_id) : (pre?.peserta||[]));
+  openModal(`<div class="mhead"><h3>${id?'Ubah jadwal meeting':(sebelumnyaId?'Jadwalkan meeting lanjutan':'Jadwalkan meeting')}</h3><button onclick="closeModal()">✕</button></div>
+    ${prev?`<div class="card" style="background:#EFF6FF;border-color:#BFDBFE;padding:10px 14px"><b class="small">Menyambung dari: ${esc(prev.judul)} (${dscTgl(prev.tanggal)})</b>
+      ${prev.hasil?`<div class="small" style="margin-top:4px"><b>Hasil sebelumnya:</b> ${dscNl(prev.hasil)}</div>`:''}${prev.tindak_lanjut?`<div class="small"><b>Tindak lanjut:</b> ${esc(prev.tindak_lanjut)}</div>`:''}</div>`:''}
+    <div class="small muted">Peserta langsung menerima undangan. Hasil dan keputusan diisi setelah meeting berlangsung.</div>
     <label>Judul</label><input id="mtJudul" value="${v('judul')}" placeholder="mis. Evaluasi operasional akhir pekan">
-    <label>Jenis</label><select id="mtJenis">${Object.entries(DSC_JENIS_MEETING).map(([k,l])=>`<option value="${k}" ${m?.jenis===k?'selected':''}>${l}</option>`).join('')}</select>
+    <label>Jenis</label><select id="mtJenis" onchange="dscMtPeserta()">${Object.entries(DSC_JENIS_MEETING).map(([k,l])=>`<option value="${k}" ${jenis===k?'selected':''}>${l}</option>`).join('')}</select>
     <label>Departemen</label><select id="mtDept" onchange="dscMtPeserta()">${deptOpts}</select>
-    <div class="row" style="gap:8px"><div style="flex:1;min-width:130px"><label>Tanggal</label><input type="date" id="mtTgl" value="${m?.tanggal||today()}"></div>
+    <div class="row" style="gap:8px"><div style="flex:1;min-width:130px"><label>Tanggal</label><input type="date" id="mtTgl" value="${m?.tanggal||today()}" ${id?'':`min="${today()}"`}></div>
       <div style="flex:1;min-width:100px"><label>Mulai</label><input type="time" id="mtMulai" value="${(m?.jam_mulai||'').slice(0,5)}"></div>
       <div style="flex:1;min-width:100px"><label>Selesai</label><input type="time" id="mtSelesai" value="${(m?.jam_selesai||'').slice(0,5)}"></div></div>
     <label>Tempat</label><input id="mtTempat" value="${v('tempat')}">
-    <label>Peserta</label><div id="mtPeserta" style="max-height:200px;overflow-y:auto;border:1px solid var(--line);border-radius:10px;padding:6px 10px"></div>
-    <label>Hal yang dibahas</label><textarea id="mtBahas" rows="3">${v('pembahasan')}</textarea>
-    <label>Hasil dan keputusan</label><textarea id="mtHasil" rows="3">${v('hasil')}</textarea>
-    <label>Tindak lanjut / meeting berikutnya</label><input id="mtLanjut" value="${v('tindak_lanjut')}">
-    <label>Catatan pembelajaran (tanpa nama, dibaca semua karyawan, opsional)</label><textarea id="mtPemb" rows="2"></textarea>
-    <label>Tugas dari meeting (dibuat saat meeting dikirim)</label><div id="mtTugas"></div>
-    <button class="btn btn-ghost btn-sm" type="button" style="margin-top:6px" onclick="dscMtTugasTambah()">+ Tambah tugas</button>
-    <div class="row" style="gap:8px;margin-top:14px"><button class="btn btn-ghost" style="flex:1" onclick="dscMeetingSimpan(this,false)">Simpan draf</button>
-      <button class="btn btn-teal" style="flex:1" onclick="dscMeetingSimpan(this,true)">Simpan dan kirim</button></div>`);
-  window._dscPesertaAwal = Object.fromEntries(peserta.map(p=>[p.staff_id, p.hadir]));
+    <label>Peserta yang diundang</label><div id="mtPeserta" style="max-height:200px;overflow-y:auto;border:1px solid var(--line);border-radius:10px;padding:6px 10px"></div>
+    <label>Agenda / hal yang akan dibahas</label><textarea id="mtBahas" rows="3">${v('pembahasan')}</textarea>
+    <button class="btn btn-teal" style="margin-top:14px;width:100%" onclick="dscMeetingSimpan(this)">${id?'Simpan perubahan jadwal':'Jadwalkan dan kirim undangan'}</button>
+    <div class="small muted" style="margin-top:6px">Bila tanggalnya hari ini atau sudah lewat, Anda langsung diminta mengisi hasil meeting.</div>`);
   dscMtPeserta();
 }
 function dscMtPeserta(){
-  const dept = $('mtDept').value || '';
-  const pilih = {...(window._dscPesertaAwal||{})};
-  document.querySelectorAll('.mtPes').forEach(el=>{ if(el.checked) pilih[el.value] = $('mtH-'+el.value)?.value||'hadir'; else delete pilih[el.value]; });
+  const pilih = new Set(window._dscPesertaAwal||[]);
+  document.querySelectorAll('.mtPes').forEach(el=>{ if(el.checked) pilih.add(el.value); else pilih.delete(el.value); });
   window._dscPesertaAwal = pilih;
-  const list = dscPesertaKandidat(dept).sort((a,b)=>a.name.localeCompare(b.name));
-  $('mtPeserta').innerHTML = list.length ? list.map(p=>`<div class="row" style="justify-content:space-between;padding:4px 0">
-    <label class="checkline" style="margin:0"><input type="checkbox" class="mtPes" value="${p.id}" ${pilih[p.id]?'checked':''}>${esc(p.name)} <span class="small muted">${ROLES[p.role]}</span></label>
-    <select id="mtH-${p.id}" style="width:auto;padding:4px 8px"><option value="hadir" ${pilih[p.id]==='hadir'||!pilih[p.id]?'selected':''}>hadir</option><option value="izin" ${pilih[p.id]==='izin'?'selected':''}>izin</option><option value="absen" ${pilih[p.id]==='absen'?'selected':''}>tidak hadir</option></select></div>`).join('')
+  const list = dscPesertaKandidat($('mtDept').value||'', $('mtJenis').value).sort((a,b)=>a.name.localeCompare(b.name));
+  $('mtPeserta').innerHTML = list.length ? list.map(p=>`<label class="checkline" style="margin:3px 0"><input type="checkbox" class="mtPes" value="${p.id}" ${pilih.has(p.id)?'checked':''}>${esc(p.name)} <span class="small muted">${ROLES[p.role]}${p.department?' · '+esc(ALL_STAFF_DEPTS[p.department]?.label||p.department):''}</span></label>`).join('')
     : '<span class="small muted">Tidak ada kandidat peserta.</span>';
 }
-function dscMtTugasTambah(){
-  const box = $('mtTugas'), i = box.children.length;
-  const hadir = Array.from(document.querySelectorAll('.mtPes:checked')).map(el=>el.value);
-  if(!hadir.length){ toast('Pilih peserta dulu'); return; }
-  const div = document.createElement('div'); div.className = 'mtTugasRow'; div.style.cssText = 'border:1px solid var(--line);border-radius:10px;padding:8px;margin-top:6px';
-  div.innerHTML = `<input class="mtTx" placeholder="Tugas yang harus dikerjakan">
-    <div class="row" style="gap:8px;margin-top:6px"><select class="mtWho" style="flex:1">${hadir.map(id=>`<option value="${id}">${esc(dscNama(id))}</option>`).join('')}</select>
-    <input type="date" class="mtDue" style="flex:1" value="${dscAddDays(today(),3)}"><button class="btn btn-ghost btn-sm" type="button" onclick="this.closest('.mtTugasRow').remove()">Hapus</button></div>`;
-  box.appendChild(div);
-}
-function dscMeetingSimpan(btn, kirim){ dscBusy(btn, async()=>{
+function dscMeetingSimpan(btn){ dscBusy(btn, async()=>{
   const judul = $('mtJudul').value.trim(); if(judul.length<3){ toast('Judul wajib diisi'); return; }
   const tgl = $('mtTgl').value; if(!tgl){ toast('Tanggal wajib diisi'); return; }
-  const pesertaEl = Array.from(document.querySelectorAll('.mtPes:checked'));
-  if(kirim && !pesertaEl.length){ toast('Pilih minimal satu peserta'); return; }
-  if(kirim && $('mtHasil').value.trim().length<3){ toast('Hasil / keputusan wajib diisi sebelum dikirim'); return; }
+  const id0 = window._dscMtId;
+  if(!id0 && tgl < today()){ toast('Tanggal tidak boleh sebelum hari ini. Untuk meeting yang sudah terjadi, pilih tanggal hari ini lalu isi hasilnya.'); return; }
+  const jenis = $('mtJenis').value, dept = $('mtDept').value || null;
+  if(!dept && !(isMgr() || jenis==='sosialisasi')){ toast('Meeting lintas departemen hanya untuk jenis Sosialisasi atau oleh Manager/Owner'); return; }
+  const pes = Array.from(document.querySelectorAll('.mtPes:checked')).map(el=>el.value);
+  if(!pes.length){ toast('Pilih minimal satu peserta'); return; }
+  const mulai = $('mtMulai').value||null, selesai = $('mtSelesai').value||null;
+  if(mulai && selesai && selesai<=mulai){ toast('Jam selesai harus setelah jam mulai'); return; }
+  const row = {judul, jenis, department:dept, tanggal:tgl, jam_mulai:mulai, jam_selesai:selesai, tempat:$('mtTempat').value.trim()||null,
+    pembahasan:$('mtBahas').value.trim()||null};
+  let id = id0;
+  if(id){ await dscQ(db.from('disc_meetings').update(row).eq('id',id).select()); }
+  else { const r = await dscQ(db.from('disc_meetings').insert({...row, meeting_sebelumnya:window._dscMtPrev||null}).select()); id = r[0].id; }
+  try{
+    const lama = (await dscQ(db.from('disc_meeting_peserta').select('staff_id').eq('meeting_id',id))).map(x=>x.staff_id);
+    const hapus = lama.filter(x=>!pes.includes(x));
+    if(hapus.length) await dscQ(db.from('disc_meeting_peserta').delete().eq('meeting_id',id).in('staff_id',hapus));
+    const baru = pes.filter(x=>!lama.includes(x)).map(x=>({meeting_id:id, staff_id:x}));
+    if(baru.length) await dscQ(db.from('disc_meeting_peserta').insert(baru).select());
+  }catch(e){
+    closeModal(); toast('Meeting tersimpan, tetapi peserta gagal ditambah: '+(e.message||e)+'. Buka meetingnya lalu pilih Ubah jadwal.'); dscRenderTab(); return;
+  }
+  closeModal();
+  if(!id0 && tgl <= today()){ toast('Meeting dicatat. Silakan isi hasilnya.'); await dscMeetingSelesaiForm(id); return; }
+  toast(id0?'Jadwal diperbarui':'Undangan terkirim ke peserta'); dscRenderTab();
+}); }
+
+/* Isi hasil setelah meeting berlangsung */
+async function dscMeetingSelesaiForm(id){
+  const [mr, pes] = await Promise.all([dscQ(db.from('disc_meetings').select('*').eq('id',id)), dscQ(db.from('disc_meeting_peserta').select('*').eq('meeting_id',id))]);
+  const m = mr[0];
+  if(!m || m.status!=='dijadwalkan'){ toast('Meeting ini tidak sedang menunggu hasil'); return; }
+  if(dscMBelumBisaSelesai(m)){ toast('Hasil baru bisa diisi pada atau setelah '+dscTgl(m.tanggal)); return; }
+  window._dscMtId = id; window._dscSelPes = pes;
+  openModal(`<div class="mhead"><h3>Isi hasil meeting</h3><button onclick="closeModal()">✕</button></div>
+    <div><b>${esc(m.judul)}</b><div class="small muted">${dscTgl(m.tanggal)} ${m.tempat?'· '+esc(m.tempat):''}</div></div>
+    <label>Kehadiran</label><div>${pes.map(p=>`<div class="row" style="justify-content:space-between;padding:4px 0;border-top:1px solid var(--line)"><span>${esc(dscNama(p.staff_id))}</span>
+      <select class="slHadir" data-id="${p.staff_id}" style="width:auto;padding:4px 8px" onchange="dscSelTugasOpsi()"><option value="hadir" ${p.hadir==='hadir'||p.hadir==='diundang'?'selected':''}>hadir</option><option value="izin" ${p.hadir==='izin'?'selected':''}>izin</option><option value="absen" ${p.hadir==='absen'?'selected':''}>tidak hadir</option></select></div>`).join('')}</div>
+    <label>Hal yang dibahas</label><textarea id="slBahas" rows="3">${esc(m.pembahasan||'')}</textarea>
+    <label>Hasil dan keputusan (wajib)</label><textarea id="slHasil" rows="3"></textarea>
+    <label>Tindak lanjut</label><input id="slLanjut" placeholder="mis. Tinjau hasil tanggal 22 Des">
+    <label>Catatan pembelajaran (tanpa nama, dibaca semua karyawan, opsional)</label><textarea id="slPemb" rows="2"></textarea>
+    <label>Tugas dari meeting (masuk ke daftar tugas peserta yang hadir)</label><div id="mtTugas"></div>
+    <button class="btn btn-ghost btn-sm" type="button" style="margin-top:6px" onclick="dscMtTugasTambah()">+ Tambah tugas</button>
+    <label class="checkline"><input type="checkbox" id="slLanjutan"> Perlu meeting lanjutan (form jadwal terbuka setelah ini, tersambung ke hasil meeting ini)</label>
+    <button class="btn btn-teal" style="margin-top:14px;width:100%" onclick="dscMeetingSelesaiSimpan(this)">Simpan hasil dan selesaikan meeting</button>`);
+}
+function dscSelTugasOpsi(){
+  const hadir = Array.from(document.querySelectorAll('.slHadir')).filter(s=>s.value==='hadir').map(s=>s.dataset.id);
+  document.querySelectorAll('.mtWho').forEach(sel=>{ const cur = sel.value;
+    sel.innerHTML = hadir.map(i=>`<option value="${i}" ${i===cur?'selected':''}>${esc(dscNama(i))}</option>`).join(''); });
+}
+function dscMtTugasTambah(){
+  const hadir = Array.from(document.querySelectorAll('.slHadir')).filter(s=>s.value==='hadir').map(s=>s.dataset.id);
+  if(!hadir.length){ toast('Belum ada peserta yang hadir'); return; }
+  const div = document.createElement('div'); div.className = 'mtTugasRow'; div.style.cssText = 'border:1px solid var(--line);border-radius:10px;padding:8px;margin-top:6px';
+  div.innerHTML = `<input class="mtTx" placeholder="Tugas yang harus dikerjakan">
+    <div class="row" style="gap:8px;margin-top:6px"><select class="mtWho" style="flex:1">${hadir.map(i=>`<option value="${i}">${esc(dscNama(i))}</option>`).join('')}</select>
+    <input type="date" class="mtDue" style="flex:1" value="${dscAddDays(today(),3)}"><button class="btn btn-ghost btn-sm" type="button" onclick="this.closest('.mtTugasRow').remove()">Hapus</button></div>`;
+  $('mtTugas').appendChild(div);
+}
+function dscMeetingSelesaiSimpan(btn){ dscBusy(btn, async()=>{
+  const id = window._dscMtId;
+  const hasil = $('slHasil').value.trim(); if(hasil.length<5){ toast('Hasil dan keputusan wajib diisi (minimal 5 huruf)'); return; }
+  const hadir = Array.from(document.querySelectorAll('.slHadir')).map(s=>({id:s.dataset.id, h:s.value}));
+  if(!hadir.some(x=>x.h==='hadir')){ toast('Tandai minimal satu peserta yang hadir'); return; }
   const tugas = Array.from(document.querySelectorAll('.mtTugasRow')).map(r=>({text:r.querySelector('.mtTx').value.trim(), who:r.querySelector('.mtWho').value, due:r.querySelector('.mtDue').value}));
   if(tugas.some(t=>!t.text)){ toast('Ada tugas yang belum diisi'); return; }
-  if(!kirim && tugas.length){ toast('Tugas hanya dibuat saat meeting dikirim. Pilih Simpan dan kirim.'); return; }
-  if(kirim && !confirm('Kirim meeting ini ke peserta? Tugas akan langsung masuk ke daftar tugas mereka.')) return;
-  const row = {judul, jenis:$('mtJenis').value, department:$('mtDept').value||null, tanggal:tgl,
-    jam_mulai:$('mtMulai').value||null, jam_selesai:$('mtSelesai').value||null, tempat:$('mtTempat').value.trim()||null,
-    pembahasan:$('mtBahas').value.trim()||null, hasil:$('mtHasil').value.trim()||null, tindak_lanjut:$('mtLanjut').value.trim()||null,
-    status: kirim?'terkirim':'draf'};
-  let id = window._dscMtId;
-  if(id){ await dscQ(db.from('disc_meetings').update(row).eq('id',id).select()); }
-  else { const r = await dscQ(db.from('disc_meetings').insert(row).select()); id = r[0].id; }
-  const lama = await dscQ(db.from('disc_meeting_peserta').select('staff_id').eq('meeting_id',id));
-  const baru = pesertaEl.map(el=>({meeting_id:id, staff_id:el.value, hadir:$('mtH-'+el.value).value}));
-  const idBaru = new Set(baru.map(b=>b.staff_id));
-  const hapus = lama.filter(l=>!idBaru.has(l.staff_id)).map(l=>l.staff_id);
-  if(hapus.length) await dscQ(db.from('disc_meeting_peserta').delete().eq('meeting_id',id).in('staff_id',hapus));
-  if(baru.length) await dscQ(db.from('disc_meeting_peserta').upsert(baru,{onConflict:'meeting_id,staff_id'}).select());
-  const pemb = $('mtPemb').value.trim();
-  if(kirim && pemb.length>=5) await dscQ(db.from('disc_pembelajaran').insert({meeting_id:id, department:row.department, isi:pemb}).select());
-  if(kirim && tugas.length) await dscBuatTugas(id, judul, tugas);
-  closeModal(); toast(kirim?'Meeting terkirim':'Draf tersimpan'); dscRenderTab();
+  if(!confirm('Selesaikan meeting ini? Setelah selesai, hasil dan kehadiran tidak bisa diubah, dan tugas langsung dibuat.')) return;
+  const m = (await dscQ(db.from('disc_meetings').select('*').eq('id',id)))[0];
+  for(const x of hadir) await dscQ(db.from('disc_meeting_peserta').update({hadir:x.h}).eq('meeting_id',id).eq('staff_id',x.id).select());
+  const lanjut = $('slLanjut').value.trim()||null;
+  await dscQ(db.from('disc_meetings').update({pembahasan:$('slBahas').value.trim()||null, hasil, tindak_lanjut:lanjut, status:'selesai'}).eq('id',id).select());
+  const pemb = $('slPemb').value.trim();
+  if(pemb.length>=5) await dscQ(db.from('disc_pembelajaran').insert({meeting_id:id, department:m.department, isi:pemb}).select());
+  if(tugas.length) await dscBuatTugas(id, m.judul, tugas);
+  const mauLanjutan = $('slLanjutan').checked;
+  closeModal(); toast('Meeting selesai. Hasil tersimpan.');
+  if(mauLanjutan){ await dscLanjutanDari(id, m, hadir.map(x=>x.id), lanjut); return; }
+  dscRenderTab();
 }); }
+async function dscLanjutanDari(id, m, pesertaIds, agenda){
+  if(!m){ m = (await dscQ(db.from('disc_meetings').select('*').eq('id',id)))[0]; }
+  if(!pesertaIds){ pesertaIds = (await dscQ(db.from('disc_meeting_peserta').select('staff_id').eq('meeting_id',id))).map(x=>x.staff_id); }
+  await dscMeetingForm(null, {sebelumnya:id, judul:'Lanjutan: '+m.judul.replace(/^Lanjutan:\s*/,''), jenis:m.jenis, dept:m.department,
+    pembahasan: agenda ?? m.tindak_lanjut ?? '', peserta:pesertaIds.filter(x=>x!==me.id)});
+}
 async function dscBuatTugas(meetingId, judul, tugas){
   const rows = tugas.map(t=>{
     const p = profilesCache.find(x=>x.id===t.who);
@@ -10970,34 +11124,59 @@ async function dscBuatTugas(meetingId, judul, tugas){
   });
   await dscQ(db.from('task_items').insert(rows).select());
 }
+function dscBatalForm(id){
+  openModal(`<div class="mhead"><h3>Batalkan meeting</h3><button onclick="closeModal()">✕</button></div>
+    <div class="small muted">Meeting yang dibatalkan tetap tercatat beserta alasannya. Peserta melihat statusnya.</div>
+    <label>Alasan pembatalan</label><textarea id="btAlasan" rows="3"></textarea>
+    <button class="btn btn-teal" style="margin-top:14px;width:100%" onclick="dscBatalSimpan(this,${id})">Batalkan meeting</button>`);
+}
+function dscBatalSimpan(btn,id){ dscBusy(btn, async()=>{
+  const al = $('btAlasan').value.trim(); if(al.length<5){ toast('Alasan wajib diisi (minimal 5 huruf)'); return; }
+  await dscQ(db.from('disc_meetings').update({status:'dibatalkan', alasan_batal:al}).eq('id',id).select());
+  closeModal(); toast('Meeting dibatalkan'); dscRenderTab();
+}); }
 
 /* ---------- Detail meeting ---------- */
 async function dscBukaMeeting(id){
-  const [mr, pes] = await Promise.all([
+  const [mr, pes, anak] = await Promise.all([
     dscQ(db.from('disc_meetings').select('*').eq('id',id)),
-    dscQ(db.from('disc_meeting_peserta').select('*').eq('meeting_id',id))]);
+    dscQ(db.from('disc_meeting_peserta').select('*').eq('meeting_id',id)),
+    dscQ(db.from('disc_meetings').select('id,judul,tanggal,status').eq('meeting_sebelumnya',id).order('tanggal'))]);
   const m = mr[0]; if(!m){ toast('Meeting tidak ditemukan'); return; }
+  let prev = null; if(m.meeting_sebelumnya){ try{ prev = (await dscQ(db.from('disc_meetings').select('*').eq('id',m.meeting_sebelumnya)))[0]; }catch(e){} }
   let tugas = []; try{ tugas = await dscQ(db.from('task_items').select('*').eq('meeting_id',id)); }catch(e){}
   const pembuat = m.created_by===me.id || isMgr();
   const saya = pes.find(p=>p.staff_id===me.id);
   let h = `<div class="mhead"><h3>${esc(m.judul)}</h3><button onclick="closeModal()">✕</button></div>
-    <div class="small muted">${DSC_JENIS_MEETING[m.jenis]||''} ${dscDeptTag(m.department)} ${m.status==='draf'?dscBadge('draf'):''}</div>
+    <div class="row" style="gap:6px">${dscMBadge(m.status)}${dscMTerlambat(m)?dscTag('Hasil belum diisi','#FEE2E2','#B91C1C'):''}<span class="small muted">${DSC_JENIS_MEETING[m.jenis]||''}</span>${dscDeptTag(m.department)}</div>
     <p><b>${dscTgl(m.tanggal)}</b>${m.jam_mulai?' · '+m.jam_mulai.slice(0,5)+(m.jam_selesai?' - '+m.jam_selesai.slice(0,5):''):''}${m.tempat?' · '+esc(m.tempat):''}<br><span class="small muted">Dibuat oleh ${esc(dscNama(m.created_by))}</span></p>`;
-  if(m.pembahasan) h += `<label>Dibahas</label><div>${dscNl(m.pembahasan)}</div>`;
+  if(prev) h += `<div class="card" style="background:#EFF6FF;border-color:#BFDBFE;padding:10px 14px"><div class="row" style="justify-content:space-between"><b class="small">Lanjutan dari: ${esc(prev.judul)} (${dscTgl(prev.tanggal)})</b>
+    <button class="btn btn-ghost btn-sm" onclick="dscBukaMeeting(${prev.id})">Buka</button></div>
+    ${prev.hasil?`<div class="small" style="margin-top:4px"><b>Hasil sebelumnya:</b> ${dscNl(prev.hasil)}</div>`:''}${prev.tindak_lanjut?`<div class="small"><b>Tindak lanjut:</b> ${esc(prev.tindak_lanjut)}</div>`:''}</div>`;
+  else if(m.meeting_sebelumnya) h += `<div class="small muted">Meeting ini lanjutan dari meeting lain yang tidak bisa Anda lihat.</div>`;
+  if(m.status==='dibatalkan') h += `<label>Alasan pembatalan</label><div>${dscNl(m.alasan_batal)}</div>`;
+  if(m.pembahasan) h += `<label>${m.status==='selesai'?'Dibahas':'Agenda'}</label><div>${dscNl(m.pembahasan)}</div>`;
   if(m.hasil) h += `<label>Hasil dan keputusan</label><div>${dscNl(m.hasil)}</div>`;
   if(m.tindak_lanjut) h += `<label>Tindak lanjut</label><div>${esc(m.tindak_lanjut)}</div>`;
-  h += `<label>Peserta</label>` + (pes.length ? pes.map(p=>`<div class="row" style="justify-content:space-between;padding:4px 0;border-top:1px solid var(--line)"><span>${esc(dscNama(p.staff_id))} <span class="small muted">${p.hadir==='absen'?'tidak hadir':p.hadir}</span></span>
-      ${m.jenis==='sosialisasi' ? (p.konfirmasi_at ? dscTag('Sudah konfirmasi '+dscWaktu(p.konfirmasi_at),'#DCFCE7','#166534') : dscTag('Belum konfirmasi','#FEF3C7','#92400E')) : ''}</div>`).join('') : '<div class="small muted">-</div>');
+  h += `<label>Peserta</label>` + (pes.length ? pes.map(p=>`<div class="row" style="justify-content:space-between;padding:4px 0;border-top:1px solid var(--line)"><span>${esc(dscNama(p.staff_id))} <span class="small muted">${dscHadirLabel(p.hadir)}</span></span>
+      ${m.jenis==='sosialisasi'&&m.status==='selesai'&&p.hadir==='hadir' ? (p.konfirmasi_at ? dscTag('Sudah konfirmasi '+dscWaktu(p.konfirmasi_at),'#DCFCE7','#166534') : dscTag('Belum konfirmasi','#FEF3C7','#92400E')) : ''}</div>`).join('') : '<div class="small muted">-</div>');
   if(tugas.length) h += `<label>Tugas dari meeting</label>` + tugas.map(t=>`<div style="padding:4px 0;border-top:1px solid var(--line)">${esc(t.task_text)} <span class="small muted">· ${esc(dscNama(t.staff_id))} · ${t.status==='selesai'?'selesai':'belum'}</span></div>`).join('');
-  if(m.jenis==='sosialisasi' && m.status==='terkirim' && saya && !saya.konfirmasi_at && saya.hadir==='hadir'){
+  if(anak.length) h += `<label>Meeting lanjutan</label>` + anak.map(a=>`<div class="row" style="justify-content:space-between;padding:4px 0;border-top:1px solid var(--line)"><span>${esc(a.judul)} <span class="small muted">${dscTgl(a.tanggal)}</span></span><span class="row" style="gap:6px">${dscMBadge(a.status)}<button class="btn btn-ghost btn-sm" onclick="dscBukaMeeting(${a.id})">Buka</button></span></div>`).join('');
+  if(m.jenis==='sosialisasi' && m.status==='selesai' && saya && !saya.konfirmasi_at && saya.hadir==='hadir'){
     h += `<div class="card" style="margin-top:12px"><b>Konfirmasi kehadiran dan penerimaan</b>
       <label class="checkline"><input type="checkbox" id="kfCek"> Saya hadir dan sudah menerima sosialisasi ini</label>
       <div class="small muted">Waktu konfirmasi dicatat otomatis oleh sistem atas nama akun Anda.</div>
       <button class="btn btn-teal" style="width:100%;margin-top:10px" onclick="dscMeetingKonfirmasi(this,${m.id})">Konfirmasi</button></div>`;
   }
-  if(pembuat && m.status==='draf') h += `<div class="row" style="gap:8px;margin-top:12px"><button class="btn btn-ghost" style="flex:1" onclick="dscMeetingForm(${m.id})">Ubah draf</button>
-    <button class="btn btn-ghost" style="flex:1;color:#B91C1C" onclick="dscMeetingHapus(this,${m.id})">Hapus draf</button></div>`;
-  if(pembuat && m.status==='terkirim') h += `<button class="btn btn-ghost" style="width:100%;margin-top:12px" onclick="dscTugasTambahModal(${m.id})">+ Tambah tugas dari meeting ini</button>`;
+  if(pembuat && m.status==='dijadwalkan'){
+    h += dscMBelumBisaSelesai(m)
+      ? `<div class="small muted" style="margin-top:12px">Hasil meeting baru bisa diisi pada ${dscTgl(m.tanggal)}.</div>`
+      : `<button class="btn btn-teal" style="width:100%;margin-top:12px" onclick="dscMeetingSelesaiForm(${m.id})">Isi hasil meeting</button>`;
+    h += `<div class="row" style="gap:8px;margin-top:8px"><button class="btn btn-ghost" style="flex:1" onclick="dscMeetingForm(${m.id})">Ubah jadwal</button>
+      <button class="btn btn-ghost" style="flex:1;color:#B91C1C" onclick="dscBatalForm(${m.id})">Batalkan</button></div>`;
+  }
+  if(pembuat && m.status==='selesai') h += `<div class="row" style="gap:8px;margin-top:12px"><button class="btn btn-ghost" style="flex:1" onclick="closeModal();dscLanjutanDari(${m.id})">Jadwalkan meeting lanjutan</button>
+    <button class="btn btn-ghost" style="flex:1" onclick="dscTugasTambahModal(${m.id})">+ Tambah tugas</button></div>`;
   openModal(h);
 }
 function dscMeetingKonfirmasi(btn,id){ dscBusy(btn, async()=>{
@@ -11005,20 +11184,17 @@ function dscMeetingKonfirmasi(btn,id){ dscBusy(btn, async()=>{
   await dscQ(db.from('disc_meeting_peserta').update({konfirmasi_at:new Date().toISOString()}).eq('meeting_id',id).eq('staff_id',me.id).select());
   closeModal(); toast('Konfirmasi tercatat'); dscRenderTab();
 }); }
-function dscMeetingHapus(btn,id){ dscBusy(btn, async()=>{
-  if(!confirm('Hapus draf meeting ini?')) return;
-  await dscQ(db.from('disc_meetings').delete().eq('id',id).select()); closeModal(); dscRenderTab();
-}); }
 async function dscTugasTambahModal(id){
-  const [mr, pes] = await Promise.all([dscQ(db.from('disc_meetings').select('judul').eq('id',id)), dscQ(db.from('disc_meeting_peserta').select('staff_id').eq('meeting_id',id))]);
+  const [mr, pes] = await Promise.all([dscQ(db.from('disc_meetings').select('judul').eq('id',id)), dscQ(db.from('disc_meeting_peserta').select('staff_id,hadir').eq('meeting_id',id))]);
   window._dscTgMt = {id, judul:mr[0]?.judul||''};
   openModal(`<div class="mhead"><h3>Tambah tugas</h3><button onclick="closeModal()">✕</button></div>
-    <label>Tugas</label><input id="tgmText"><label>Untuk</label><select id="tgmWho">${pes.map(p=>`<option value="${p.staff_id}">${esc(dscNama(p.staff_id))}</option>`).join('')}</select>
+    <label>Tugas</label><input id="tgmText"><label>Untuk</label><select id="tgmWho">${pes.filter(p=>p.hadir==='hadir').map(p=>`<option value="${p.staff_id}">${esc(dscNama(p.staff_id))}</option>`).join('')}</select>
     <label>Tenggat</label><input type="date" id="tgmDue" value="${dscAddDays(today(),3)}">
     <button class="btn btn-teal" style="margin-top:14px;width:100%" onclick="dscTugasTambahSimpan(this)">Simpan</button>`);
 }
 function dscTugasTambahSimpan(btn){ dscBusy(btn, async()=>{
   const text = $('tgmText').value.trim(); if(!text){ toast('Tugas wajib diisi'); return; }
+  if(!$('tgmWho').value){ toast('Tidak ada peserta yang hadir'); return; }
   await dscBuatTugas(window._dscTgMt.id, window._dscTgMt.judul, [{text, who:$('tgmWho').value, due:$('tgmDue').value}]);
   closeModal(); toast('Tugas dibuat');
 }); }
@@ -11210,6 +11386,8 @@ function go(p){
   try{ localStorage.setItem('lastPage', p); }catch(e){} // aman kalau localStorage diblokir browser
   document.querySelectorAll('#drawer button').forEach(b=>b.classList.remove('on'));
   const nb=$('nav-'+p); if(nb) nb.classList.add('on');
+  document.querySelectorAll('#drawer [data-keys]').forEach(b=>{ if(b.dataset.keys.split(',').includes(p)) b.classList.add('on'); });
+  try{ navSync(p); }catch(e){ console.warn('navSync', e); } // tampilan menu tidak boleh menghalangi halaman
   closeDrawer();
   $('main').innerHTML = '<p class="muted">Memuat...</p>';
   window.scrollTo(0,0);
@@ -16446,7 +16624,8 @@ async function renderTreatment(){
   ]);
   const names = [...new Set(recentNames.map(r=>(r.nama_luar||'').trim()).filter(Boolean))];
   const staffList = profilesCache.filter(p=>['spv','staff'].includes(p.role) && p.active);
-  $('main').innerHTML = `<h2>Catat Treatment</h2>
+  $('main').innerHTML = `<div class="row" style="justify-content:space-between"><h2>Catat Treatment</h2>
+    <button class="btn btn-ghost btn-sm" onclick="exportTreatmentModal()">⬇ Export Data</button></div>
     <div class="card">
       <p class="small muted">Dibayar per sesi — tidak masuk absensi dan tidak dihitung sebagai jam lembur.</p>
       <label>Tanggal</label><input type="date" id="trTgl" value="${today()}">
@@ -16558,6 +16737,69 @@ async function exportKehadiranExcel(){
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Kehadiran');
   XLSX.writeFile(wb, `Riwayat_Kehadiran_${m}.xlsx`);
+}
+async function exportTreatmentModal(){
+  if(!bolehTreatment()){ toast('Tidak berhak mengekspor data treatment'); return; }
+  const pools = await q(db.from('pool_types').select('*').order('sort_order'));
+  const t = today();
+  openModal(`<div class="mhead"><h3>Export Data Treatment</h3><button onclick="closeModal()">✕</button></div>
+    <label>Dari Tanggal</label><input type="date" id="xtFrom" value="${t.slice(0,8)}01">
+    <label>Sampai Tanggal</label><input type="date" id="xtTo" value="${t}">
+    <label>Kolam</label><select id="xtPool"><option value="">Semua Kolam</option>${pools.map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select>
+    <label>Pelaksana</label><select id="xtTipe"><option value="">Semua (orang luar + karyawan)</option><option value="luar">Orang luar saja</option><option value="karyawan">Karyawan saja</option></select>
+    ${isMgr()?`<label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="xtBatal" style="width:auto"> Sertakan catatan yang dibatalkan (sheet terpisah)</label>`:''}
+    <p class="small muted" style="margin-top:10px">Isi file: sheet <b>Rekap</b> (total sesi per pelaksana per kolam) dan <b>Rincian</b> (per catatan). Catatan yang dibatalkan tidak ikut dihitung di Rekap.</p>
+    <button class="btn btn-teal" id="btnXt" style="margin-top:14px;width:100%" onclick="exportTreatmentRange()">⬇ Export Excel</button>`);
+}
+async function _xtAmbil(from,to,poolId,tipe,batal){
+  // PostgREST membatasi jumlah baris per permintaan, jadi ambil per halaman sampai habis
+  const out=[]; const PAGE=1000;
+  for(let off=0; off<50000; off+=PAGE){
+    let qy = db.from('treatment_logs').select('*').gte('tanggal',from).lte('tanggal',to);
+    qy = batal ? qy.not('voided_at','is',null) : qy.is('voided_at',null);
+    if(poolId) qy = qy.eq('pool_type_id',Number(poolId));
+    if(tipe) qy = qy.eq('pelaksana_tipe',tipe);
+    const part = await q(qy.order('tanggal').order('id').range(off,off+PAGE-1));
+    if(!part) throw new Error('Gagal mengambil data');
+    out.push(...part);
+    if(part.length<PAGE) return out;
+  }
+  throw new Error('Data terlalu banyak (>50.000 baris), persempit rentang tanggal');
+}
+async function exportTreatmentRange(){
+  const from=$('xtFrom').value, to=$('xtTo').value;
+  if(!from||!to){ toast('Rentang tanggal wajib diisi'); return; }
+  if(from>to){ toast('Tanggal "dari" tidak boleh setelah "sampai"'); return; }
+  if(!lockBtn($('btnXt'))) return;
+  try{
+    await ensureXlsx();
+    const poolId=$('xtPool').value, tipe=$('xtTipe').value, withBatal=!!$('xtBatal')?.checked && isMgr();
+    const [list, pools, batal] = await Promise.all([
+      _xtAmbil(from,to,poolId,tipe,false),
+      q(db.from('pool_types').select('*')),
+      withBatal ? _xtAmbil(from,to,poolId,tipe,true) : Promise.resolve([])
+    ]);
+    if(!list.length && !batal.length){ toast('Tidak ada data pada filter ini'); return; }
+    const pn = id=>pools.find(p=>p.id===id)?.name||'-';
+    const st = x=>x.pelaksana_tipe==='karyawan'?'Karyawan':'Orang luar';
+    const detail = list.map(x=>({Tanggal:x.tanggal, Pelaksana:_tgName(x), Status:st(x), Kolam:pn(x.pool_type_id),
+      'Jumlah Sesi':x.jumlah_sesi, 'Dicatat oleh':uname(x.created_by), 'Waktu Dicatat':fdt(x.created_at), Catatan:x.catatan||''}));
+    const rk={};
+    list.forEach(x=>{ const k=_tgKey(x)+'|'+x.pool_type_id;
+      rk[k]=rk[k]||{Pelaksana:_tgName(x), Status:st(x), Kolam:pn(x.pool_type_id), 'Jumlah Sesi':0}; rk[k]['Jumlah Sesi']+=x.jumlah_sesi; });
+    const rekap = Object.values(rk).sort((a,b)=>a.Pelaksana.localeCompare(b.Pelaksana)||a.Kolam.localeCompare(b.Kolam));
+    const total = list.reduce((s,x)=>s+x.jumlah_sesi,0);
+    rekap.push({Pelaksana:'TOTAL', Status:'', Kolam:'', 'Jumlah Sesi':total});
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rekap), 'Rekap');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(detail), 'Rincian');
+    if(withBatal) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(batal.map(x=>({Tanggal:x.tanggal, Pelaksana:_tgName(x), Status:st(x), Kolam:pn(x.pool_type_id),
+      'Jumlah Sesi':x.jumlah_sesi, 'Dicatat oleh':uname(x.created_by), 'Dibatalkan oleh':x.voided_by?uname(x.voided_by):'', 'Waktu Batal':x.voided_at?fdt(x.voided_at):'', 'Alasan Batal':x.void_reason||''}))), 'Dibatalkan');
+    XLSX.writeFile(wb, `Treatment_${from}_sd_${to}.xlsx`);
+    toast('✅ Export selesai: '+list.length+' catatan, '+total+' sesi');
+    closeModal();
+  }catch(err){ toast('Export gagal: '+(err.message||err)); }
+  const b=$('btnXt'); if(b){ b.disabled=false; b.style.opacity=''; }
 }
 async function exportTreatmentExcel(){
   await ensureXlsx();
