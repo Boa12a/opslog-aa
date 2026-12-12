@@ -10675,7 +10675,8 @@ async function init(){
   let lastPage = 'dashboard';
   try{ lastPage = localStorage.getItem('lastPage') || 'dashboard'; }catch(e){}
   go(lastPage);
-  dscCekTertunda(); // kabari bila ada teguran/meeting/konfirmasi yang menunggu pengguna ini
+  dscCekTertunda();
+  trnCekTertunda(); // kabari bila ada teguran/meeting/konfirmasi yang menunggu pengguna ini
   // Cek versi aplikasi: sekali sekarang, lalu berkala tiap 2 menit, dan
   // setiap kali tab/app ini dibuka lagi (kembali dari background).
   checkAppVersion();
@@ -10714,6 +10715,7 @@ function buildNav(){
   const grupSdm = [];
   if(isMgr() || isFieldWorker()) grupSdm.push(['tugas','Tugas']);
   grupSdm.push(['disiplin','Meeting & Teguran']); // semua role: karyawan melihat riwayat teguran dan pembelajarannya sendiri
+  if(me.role!=='kiosk') grupSdm.push(['training','Training']); // semua karyawan: melihat training dirinya sendiri
   if(isMgr() || isFieldWorker()) grupSdm.push(['lembur','Lembur']);
   if(isMgr() || inOpsDept || isHrSpv()) grupSdm.push(['cuti','Cuti & Sakit']);
   if(isMgr()) grupSdm.push(['quiz','Kuis']);
@@ -10731,7 +10733,7 @@ function buildNav(){
   const NAV_TREE = [
     ['Operasional', [['Log & Checklist',['log','checklist']], ['Aset & Perbaikan',['tiket','aset','mtc']], ['Pengadaan',['pengadaan','katalog']], ['Rekap Bulanan',['rekap']], ['Catat Treatment',['treatment']]]],
     ['Tim & Kehadiran', [['Jadwal Kerja',['jadwal']], ['Tenaga Harian (DW)',['dw']], ['Pengajuan',['lembur','cuti']], ['Rekap Absensi',['rekapind','kalabsen']]]],
-    ['Pembinaan', [['Tugas',['tugas']], ['Meeting & Teguran',['disiplin']], ['Kuis',['quiz','kuishist']], ['Pengumuman',['pengumuman']]]],
+    ['Pembinaan', [['Tugas',['tugas']], ['Meeting & Teguran',['disiplin']], ['Training',['training']], ['Kuis',['quiz','kuishist']], ['Pengumuman',['pengumuman']]]],
     ['Admin', [['HRD',['hrd']], ['Pengguna',['users']]]]
   ];
   const used = new Set(); const tree = [];
@@ -11377,10 +11379,524 @@ function dscPengaturanSimpan(btn){ dscBusy(btn, async()=>{
   await dscLoadSet(); toast('Tersimpan'); renderDisiplin();
 }); }
 
+/* =====================================================================
+   MODUL TRAINING (Opslog)
+   Aturan akses dan perhitungan persentase ada di database (opslog-training.sql):
+   fungsi trn_status / trn_rekap / trn_penanggung_jawab. Kode ini hanya
+   menampilkan dan mengirim; bila database menolak, pesannya ditampilkan apa adanya.
+   ===================================================================== */
+const TRN_JENIS = {wajib_arcelio:'Wajib Arcelio', wajib_divisi:'Wajib divisi', tambahan:'Tambahan'};
+const TRN_WARNA = {hijau:['#DCFCE7','#166534'], biru:['#DBEAFE','#1E40AF'], kuning:['#FEF3C7','#92400E'], merah:['#FEE2E2','#991B1B'], abu:['#E5E7EB','#374151']};
+let _trn = {tab:null, set:null, divisi:'', urut:'persen'};
+
+const trnIsOwner = () => me.role==='owner';
+const trnIsMgr = () => ['owner','manager'].includes(me.role);
+const trnIsHrSpv = () => me.role==='spv' && me.department==='HRD';
+const trnCanRecord = () => ['owner','manager','spv'].includes(me.role);
+const trnCanBobot = () => trnIsOwner() || (trnIsMgr() && !!(_trn.set && _trn.set.manager_boleh_ubah_bobot));
+const trnTgl = d => d ? new Date(String(d).slice(0,10)+'T00:00:00').toLocaleDateString('id-ID',{day:'numeric',month:'short',year:'numeric'}) : '-';
+const trnWaktu = iso => iso ? new Date(iso).toLocaleString('id-ID',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'}) : '-';
+const trnNama = id => (profilesCache.find(p=>p.id===id)||{}).name || '(tidak dikenal)';
+const trnTag = (txt,w) => { const c = TRN_WARNA[w]||TRN_WARNA.abu; return `<span class="badge" style="background:${c[0]};color:${c[1]}">${esc(txt)}</span>`; };
+const trnDeptTag = d => d && ALL_STAFF_DEPTS[d] ? `<span class="dept-tag" style="background:${ALL_STAFF_DEPTS[d].color}">${esc(ALL_STAFF_DEPTS[d].label)}</span>` : '';
+const trnPct = p => (p===null || p===undefined || p==='') ? '-' : (Math.round(Number(p)*10)/10).toLocaleString('id-ID')+'%';
+const trnPctWarna = p => (p===null || p===undefined) ? 'abu' : p>=100 ? 'hijau' : p>=60 ? 'biru' : p>=30 ? 'kuning' : 'merah';
+const trnRatio = (sel,tot) => tot>0 ? Math.round(sel*1000/tot)/10 : null;
+const trnBar = p => `<div style="height:7px;border-radius:4px;background:#E5E7EB;overflow:hidden;margin:3px 0 8px"><div style="height:100%;width:${Math.max(0,Math.min(100,p||0))}%;background:var(--teal-d)"></div></div>`;
+const trnHariSelisih = (a,b) => Math.round((new Date(a+'T00:00:00')-new Date(b+'T00:00:00'))/86400000);
+
+// Lama kerja: "1 th 2 bln", "3 bln 9 hr", "22 hari". Tanggal kosong/masa depan: "belum diisi".
+function trnLama(d){
+  if(!d) return 'belum diisi';
+  const a = new Date(d+'T00:00:00'), b = new Date(today()+'T00:00:00');
+  if(a>b) return 'belum diisi';
+  let y = b.getFullYear()-a.getFullYear(), m = b.getMonth()-a.getMonth(), dd = b.getDate()-a.getDate();
+  if(dd<0){ m--; dd += new Date(b.getFullYear(), b.getMonth(), 0).getDate(); }
+  if(m<0){ y--; m += 12; }
+  if(y>0) return `${y} th${m?` ${m} bln`:''}`;
+  if(m>0) return `${m} bln${dd?` ${dd} hr`:''}`;
+  return `${dd} hari`;
+}
+
+function trnErr(error){
+  const m = (error && error.message) || String(error);
+  if(/does not exist|schema cache|Could not find|PGRST202|42P01/i.test(m+' '+((error&&error.code)||'')))
+    return new Error('Modul Training belum diaktifkan di database. Jalankan opslog-training.sql dulu.');
+  return error;
+}
+async function trnQ(promise){ const {data,error} = await promise; if(error) throw trnErr(error); return data; }
+// UPDATE/DELETE yang ditolak aturan akses mengembalikan 0 baris TANPA error; itu harus dianggap gagal.
+async function trnUbah(promise){ const d = await trnQ(promise); if(!d || !d.length) throw new Error('Tidak ada yang berubah. Kemungkinan Anda tidak berhak, atau datanya sudah berubah. Muat ulang halaman lalu coba lagi.'); return d; }
+async function trnRpc(fn,args){ const {data,error} = await db.rpc(fn,args||{}); if(error) throw trnErr(error); return data||[]; }
+async function trnBusy(btn, fn){
+  if(btn){ if(btn.disabled) return; btn.disabled = true; btn.style.opacity = '.55'; }
+  try{ await fn(); }
+  catch(e){ console.error(e); toast('Gagal: '+(e.message||e)); }
+  finally{ if(btn){ btn.disabled = false; btn.style.opacity = ''; } }
+}
+// Ambil semua baris (PostgREST membatasi baris per permintaan, jadi per halaman)
+async function trnSemua(buat){
+  const out = [];
+  for(let off=0; off<50000; off+=1000){
+    const part = await trnQ(buat().range(off, off+999));
+    out.push(...part);
+    if(part.length<1000) return out;
+  }
+  return out;
+}
+// Karyawan yang boleh saya catat/tugaskan (cermin aturan database: tidak untuk diri sendiri;
+// SPV divisi hanya STAF divisinya; Owner/Manager/SPV HRD semua SPV dan staf aktif)
+function trnKandidat(){
+  const aktif = profilesCache.filter(p=>p.active && ['spv','staff'].includes(p.role) && p.id!==me.id);
+  if(trnIsMgr() || trnIsHrSpv()) return aktif;
+  if(me.role==='spv') return aktif.filter(p=>p.role==='staff' && p.department===me.department);
+  return [];
+}
+const trnBisaKelola = id => trnKandidat().some(p=>p.id===id);
+const trnDeptOpts = (sel,semua) => (semua?'<option value="">Semua divisi</option>':'<option value="">-</option>') +
+  Object.entries(ALL_STAFF_DEPTS).map(([k,v])=>`<option value="${k}" ${sel===k?'selected':''}>${esc(v.label)}</option>`).join('');
+
+// Input angka tidak berubah karena scroll mouse (hanya diketik)
+if(!window._trnWheelGuard){
+  window._trnWheelGuard = true;
+  document.addEventListener('wheel', e=>{ const t = e.target; if(t && t.tagName==='INPUT' && t.type==='number' && document.activeElement===t) t.blur(); }, {passive:true});
+}
+
+// Pengingat sekali setelah login. Diam bila modul belum diaktifkan.
+async function trnCekTertunda(){
+  try{
+    if(me.role==='kiosk') return;
+    const r1 = await db.rpc('trn_rekap'); if(r1.error) return;
+    const rk = r1.data||[], info = [];
+    const saya = rk.find(x=>x.staff_id===me.id);
+    if(saya){
+      if(saya.jml_perlu_diulang>0) info.push(`${saya.jml_perlu_diulang} materi Anda perlu diulang`);
+      if(saya.jml_akan_jatuh_tempo>0) info.push(`${saya.jml_akan_jatuh_tempo} materi Anda akan jatuh tempo`);
+    }
+    const kurang = x => (x.persen!==null && Number(x.persen)<100) || x.jml_perlu_diulang>0;
+    if(me.role==='spv' && me.department!=='HRD'){
+      const n = rk.filter(x=>x.staff_id!==me.id && x.department===me.department && kurang(x)).length;
+      if(n) info.push(`${n} staf divisi Anda belum lengkap training wajib`);
+    }
+    if(trnIsMgr()){
+      const r2 = await db.rpc('trn_penanggung_jawab');
+      const pj = r2.error ? [] : (r2.data||[]);
+      pj.filter(p=>p.pj_role!=='spv' && p.divisi!=='ARCELIO').forEach(p=>{
+        const n = rk.filter(x=>x.department===p.divisi && kurang(x)).length;
+        if(n) info.push(`divisi ${p.divisi} tanpa SPV: ${n} karyawan belum lengkap`);
+      });
+      const ar = pj.find(p=>p.divisi==='ARCELIO');
+      if(ar && ar.pj_role!=='spv'){
+        const n = rk.filter(x=>x.bobot_arcelio>0 && x.selesai_arcelio<x.bobot_arcelio).length;
+        if(n) info.push(`tanpa SPV HRD: ${n} karyawan belum lengkap Wajib Arcelio`);
+      }
+    }
+    if(info.length) toast('Training: '+info.join('; '));
+  }catch(e){ /* diam */ }
+}
+
+/* ---------- Halaman utama ---------- */
+async function renderTraining(){
+  try{ const s = await trnQ(db.from('trn_settings').select('*').eq('id',1)); _trn.set = s[0] || null; }
+  catch(e){ $('main').innerHTML = `<h2>Training</h2><div class="card"><p class="muted">${esc(e.message||e)}</p></div>`; return; }
+  const tabs = [];
+  if(['spv','staff'].includes(me.role)) tabs.push(['saya','Training saya']);
+  if(trnCanRecord()) tabs.push(['rekap','Rekap karyawan'],['sesi','Sesi']);
+  tabs.push(['materi','Materi']);
+  if(me.role==='owner') tabs.push(['pengaturan','Pengaturan']);
+  if(!tabs.find(t=>t[0]===_trn.tab)) _trn.tab = tabs[0][0];
+  $('main').innerHTML = `<h2>Training</h2>
+    <div class="row" id="trnTabs" style="gap:6px;margin-bottom:12px;flex-wrap:wrap">${tabs.map(([k,l])=>
+      `<button class="btn btn-sm ${_trn.tab===k?'btn-teal':'btn-ghost'}" onclick="trnGoTab('${k}')">${l}</button>`).join('')}</div>
+    <div id="trnBody"><p class="muted">Memuat...</p></div>`;
+  await trnRenderTab();
+}
+function trnGoTab(k){ _trn.tab = k; renderTraining(); }
+async function trnRenderTab(){
+  try{
+    const f = {saya:trnSaya, rekap:trnRekap, sesi:trnSesiList, materi:trnMateri, pengaturan:trnPengaturan}[_trn.tab];
+    await f();
+  }catch(e){ console.error(e); const b=$('trnBody'); if(b) b.innerHTML = `<div class="card"><b>Tidak bisa memuat.</b><p class="small muted">${esc(e.message||e)}</p></div>`; }
+}
+
+/* ---------- Training saya ---------- */
+function trnBarisMateri(s, totalBobot){
+  const porsi = totalBobot>0 ? Math.round(100*s.bobot/totalBobot) : 0;
+  const sisa = s.jatuh_tempo ? trnHariSelisih(s.jatuh_tempo, today()) : null;
+  let kanan, ikon;
+  if(!s.selesai){ ikon = '○'; kanan = trnTag('belum','abu'); }
+  else if(s.perlu_diulang){ ikon = '⟳'; kanan = trnTag(`perlu diulang, lewat ${Math.abs(sisa)} hr`,'merah'); }
+  else if(s.akan_jatuh_tempo){ ikon = '✓'; kanan = trnTag(`jatuh tempo ${trnTgl(s.jatuh_tempo)}`,'kuning'); }
+  else { ikon = '✓'; kanan = `<span class="small muted">${trnTgl(s.terakhir)}</span>`; }
+  const warna = !s.selesai ? '#9CA3AF' : s.perlu_diulang ? '#B91C1C' : s.akan_jatuh_tempo ? '#B45309' : '#15803D';
+  return `<div class="row" style="justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);align-items:center">
+    <span style="flex:1"><span style="color:${warna};font-weight:800;margin-right:6px">${ikon}</span>${esc(s.judul)}
+      <span class="small muted">· bobot ${s.bobot} (${porsi}%)${s.ulang_bulan?` · ulang tiap ${s.ulang_bulan} bln`:''}</span></span>${kanan}</div>`;
+}
+async function trnSaya(){
+  const [st, rk, mine, materi] = await Promise.all([
+    trnRpc('trn_status',{p_staff:me.id}),
+    trnRpc('trn_rekap'),
+    trnQ(db.from('trn_peserta').select('sesi_id, trn_sesi(id,tanggal,tipe,batal_at, trn_sesi_materi(materi_id))').eq('staff_id',me.id).eq('status','hadir')),
+    trnQ(db.from('trn_materi').select('id,judul,jenis,bobot'))
+  ]);
+  const r = rk.find(x=>x.staff_id===me.id);
+  const tot = r ? r.bobot_total : 0;
+  const rowsBy = j => st.filter(s=>s.jenis===j).sort((a,b)=>Number(a.selesai)-Number(b.selesai) || a.judul.localeCompare(b.judul));
+  const sek = (judul, j, sel, total) => {
+    const list = rowsBy(j);
+    if(!list.length) return '';
+    return `<div class="small muted" style="margin:12px 0 2px"><b>${judul}</b> · ${sel}/${total} bobot</div><div class="card" style="padding:2px 12px">${list.map(s=>trnBarisMateri(s,tot)).join('')}</div>`;
+  };
+  let h = `<div class="card"><div class="row" style="justify-content:space-between;gap:8px;align-items:flex-start">
+      <div><b>${esc(me.name)}</b> ${trnDeptTag(me.department)}
+        <div class="small muted">Mulai kerja ${r&&r.tanggal_mulai_kerja?trnTgl(r.tanggal_mulai_kerja):'belum diisi'} · lama kerja ${esc(trnLama(r&&r.tanggal_mulai_kerja))}</div></div>
+      ${trnTag(r&&r.persen!==null?trnPct(r.persen):'-', trnPctWarna(r?r.persen:null))}</div>
+    ${r && r.persen!==null ? trnBar(Number(r.persen))+`<div class="small muted">Bobot selesai ${r.bobot_selesai} dari ${r.bobot_total}</div>` : '<p class="small muted" style="margin-top:8px">Belum ada materi wajib yang berlaku untuk Anda.</p>'}
+    ${r&&(r.jml_perlu_diulang||r.jml_akan_jatuh_tempo)?`<div style="margin-top:8px">${r.jml_perlu_diulang?trnTag(r.jml_perlu_diulang+' materi perlu diulang','merah')+' ':''}${r.jml_akan_jatuh_tempo?trnTag(r.jml_akan_jatuh_tempo+' akan jatuh tempo','kuning'):''}</div>`:''}
+    ${r && !r.tanggal_mulai_kerja ? '<p class="small muted" style="margin-top:8px">Tanggal mulai kerja Anda belum diisi. Minta HRD mengisinya agar lama kerja tampil.</p>' : ''}</div>`;
+  if(r){
+    h += sek('Wajib Arcelio','wajib_arcelio',r.selesai_arcelio,r.bobot_arcelio);
+    h += sek('Wajib divisi '+(ALL_STAFF_DEPTS[me.department]?ALL_STAFF_DEPTS[me.department].label:''),'wajib_divisi',r.selesai_divisi,r.bobot_divisi);
+    h += sek('Tambahan yang ditugaskan kepada Anda','tambahan',r.selesai_tambahan,r.bobot_tambahan);
+  }
+  // Tambahan lain yang pernah diikuti (tidak ditugaskan, tidak dihitung persentase)
+  const berlaku = new Set(st.map(s=>s.materi_id)), lain = new Map();
+  mine.forEach(p=>{ const s = p.trn_sesi; if(!s || s.batal_at) return;
+    (s.trn_sesi_materi||[]).forEach(sm=>{ const m = materi.find(x=>x.id===sm.materi_id);
+      if(m && m.jenis==='tambahan' && !berlaku.has(m.id) && (!lain.has(m.id) || lain.get(m.id)<s.tanggal)) lain.set(m.id, s.tanggal); }); });
+  if(lain.size) h += `<div class="small muted" style="margin:12px 0 2px"><b>Tambahan lain yang pernah diikuti</b> (tidak dihitung persentase)</div><div class="card" style="padding:2px 12px">`+
+    [...lain.entries()].map(([id,t])=>`<div class="row" style="justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--line)"><span><span style="color:#15803D;font-weight:800;margin-right:6px">✓</span>${esc(materi.find(x=>x.id===id).judul)}</span><span class="small muted">${trnTgl(t)}</span></div>`).join('')+`</div>`;
+  $('trnBody').innerHTML = h;
+}
+
+/* ---------- Rekap karyawan ---------- */
+function trnRekapUbah(){ _trn.divisi = $('trnDiv').value; _trn.urut = $('trnUrut').value; trnRekap(); }
+async function trnRekap(){
+  const [rk, st, pj] = await Promise.all([trnRpc('trn_rekap'), trnRpc('trn_status'), trnRpc('trn_penanggung_jawab')]);
+  const pjMap = {}; pj.forEach(p=>pjMap[p.divisi]=p);
+  const byStaff = {}; st.forEach(s=>{ (byStaff[s.staff_id] = byStaff[s.staff_id]||[]).push(s); });
+  const divs = [...new Set(rk.map(x=>x.department).filter(Boolean))].sort();
+  if(_trn.divisi && !divs.includes(_trn.divisi)) _trn.divisi = '';
+  let list = rk.filter(x=>!_trn.divisi || x.department===_trn.divisi);
+  const lamaHari = x => x.tanggal_mulai_kerja ? trnHariSelisih(today(), x.tanggal_mulai_kerja) : -1;
+  list.sort((a,b)=>{
+    if(_trn.urut==='lama') return lamaHari(b)-lamaHari(a) || a.nama.localeCompare(b.nama,'id');
+    if(_trn.urut==='nama') return a.nama.localeCompare(b.nama,'id');
+    const pa = a.persen===null ? 101 : Number(a.persen), pb = b.persen===null ? 101 : Number(b.persen);   // tanpa materi berlaku di akhir
+    return pa-pb || a.nama.localeCompare(b.nama,'id');
+  });
+  let h = '';
+  if(trnIsMgr()){
+    const tanpa = pj.filter(p=>p.pj_role!=='spv').map(p=>{
+      const orang = p.divisi==='ARCELIO' ? rk.filter(x=>x.bobot_arcelio>0 && x.selesai_arcelio<x.bobot_arcelio) : rk.filter(x=>x.department===p.divisi && ((x.persen!==null&&Number(x.persen)<100)||x.jml_perlu_diulang>0));
+      return {p, n:orang.length};
+    }).filter(x=>x.n>0 && (x.p.divisi==='ARCELIO' || rk.some(r=>r.department===x.p.divisi)));
+    if(tanpa.length) h += `<div class="card" style="background:#FEF3C7;border-color:#FCD34D;padding:10px 14px"><b class="small">Tanggung jawab Anda (tidak ada SPV aktif)</b>`+
+      tanpa.map(x=>`<div class="small" style="margin-top:4px">${x.p.divisi==='ARCELIO'?'Training wajib Arcelio (SPV HRD tidak ada)':'Divisi '+esc(ALL_STAFF_DEPTS[x.p.divisi]?ALL_STAFF_DEPTS[x.p.divisi].label:x.p.divisi)}: ${x.n} karyawan belum lengkap</div>`).join('')+`</div>`;
+  }
+  h += `<div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:flex-end">
+    <div><label style="margin:0">Divisi</label><select id="trnDiv" onchange="trnRekapUbah()"><option value="">Semua divisi</option>${divs.map(d=>`<option value="${d}" ${_trn.divisi===d?'selected':''}>${esc(ALL_STAFF_DEPTS[d]?ALL_STAFF_DEPTS[d].label:d)}</option>`).join('')}</select></div>
+    <div><label style="margin:0">Urutkan</label><select id="trnUrut" onchange="trnRekapUbah()">
+      <option value="persen" ${_trn.urut==='persen'?'selected':''}>Persentase terendah dulu</option>
+      <option value="lama" ${_trn.urut==='lama'?'selected':''}>Lama kerja terlama dulu</option>
+      <option value="nama" ${_trn.urut==='nama'?'selected':''}>Nama A-Z</option></select></div>
+    <span class="small muted">${list.length} karyawan</span></div>`;
+  if(!list.length) h += '<p class="muted small">Tidak ada karyawan pada filter ini.</p>';
+  const kel = (label,sel,tot) => tot>0 ? `<div class="row" style="justify-content:space-between" ><span class="small muted">${label}</span><span class="small">${sel}/${tot} (${trnPct(trnRatio(sel,tot))})</span></div>${trnBar(trnRatio(sel,tot))}` : '';
+  h += list.map(x=>{
+    const rows = byStaff[x.staff_id]||[];
+    const belum = rows.filter(s=>!s.selesai), ulang = rows.filter(s=>s.perlu_diulang), segera = rows.filter(s=>s.akan_jatuh_tempo);
+    const p = pjMap[x.department];
+    const detail = (belum.length||ulang.length||segera.length) ? `<details style="margin-top:6px"><summary class="small">Rincian yang perlu ditindak</summary><div class="small" style="margin-top:6px">`+
+      (belum.length?`<div><b>Belum:</b> ${belum.map(s=>esc(s.judul)+' <span class="muted">('+s.bobot+')</span>').join(', ')}</div>`:'')+
+      (ulang.length?`<div style="margin-top:4px"><b>Perlu diulang:</b> ${ulang.map(s=>esc(s.judul)).join(', ')}</div>`:'')+
+      (segera.length?`<div style="margin-top:4px"><b>Akan jatuh tempo:</b> ${segera.map(s=>esc(s.judul)+' ('+trnTgl(s.jatuh_tempo)+')').join(', ')}</div>`:'')+`</div></details>` : '';
+    return `<div class="card"><div class="row" style="justify-content:space-between;gap:8px;align-items:flex-start">
+      <div><b>${esc(x.nama)}</b> ${trnDeptTag(x.department)} ${x.role==='spv'?trnTag('SPV','biru'):''}
+        <div class="small muted">Lama kerja ${esc(trnLama(x.tanggal_mulai_kerja))}${x.tanggal_mulai_kerja?' · sejak '+trnTgl(x.tanggal_mulai_kerja):''}${p?` · PJ: ${esc(p.pj_nama||'-')}${p.pj_role==='spv'?'':' (Manager, divisi tanpa SPV)'}`:''}</div></div>
+      ${trnTag(x.persen===null?'tanpa materi':'Total '+trnPct(x.persen), trnPctWarna(x.persen===null?null:Number(x.persen)))}</div>
+      <div style="margin-top:8px">${kel('Wajib Arcelio',x.selesai_arcelio,x.bobot_arcelio)}${kel('Wajib divisi',x.selesai_divisi,x.bobot_divisi)}${kel('Tambahan yang ditugaskan',x.selesai_tambahan,x.bobot_tambahan)}</div>
+      ${(x.jml_perlu_diulang||x.jml_akan_jatuh_tempo)?`<div>${x.jml_perlu_diulang?trnTag(x.jml_perlu_diulang+' perlu diulang','merah')+' ':''}${x.jml_akan_jatuh_tempo?trnTag(x.jml_akan_jatuh_tempo+' akan jatuh tempo','kuning'):''}</div>`:''}
+      ${detail}</div>`;
+  }).join('');
+  h += `<p class="small muted">Persentase = bobot materi selesai dibagi bobot semua materi wajib yang berlaku untuk orang itu. Materi yang lewat jadwal pengulangan tetap dihitung selesai dan diberi tanda perlu diulang.</p>`;
+  $('trnBody').innerHTML = h;
+}
+
+/* ---------- Sesi ---------- */
+async function trnSesiList(){
+  const sesi = await trnQ(db.from('trn_sesi').select('*').order('tanggal',{ascending:false}).order('id',{ascending:false}).limit(100));
+  const ids = sesi.map(s=>s.id);
+  const [sm, pes, materi] = await Promise.all([
+    ids.length ? trnSemua(()=>db.from('trn_sesi_materi').select('*').in('sesi_id',ids).order('sesi_id')) : Promise.resolve([]),
+    ids.length ? trnSemua(()=>db.from('trn_peserta').select('id,sesi_id,status').in('sesi_id',ids).order('id')) : Promise.resolve([]),
+    trnQ(db.from('trn_materi').select('id,judul'))
+  ]);
+  let h = `<div class="row" style="justify-content:space-between;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+    <span class="small muted">${sesi.length} sesi terakhir</span><button class="btn btn-teal btn-sm" onclick="trnSesiForm()">+ Sesi baru</button></div>`;
+  if(!sesi.length) h += '<p class="muted small">Belum ada sesi training yang dicatat.</p>';
+  h += sesi.map(s=>{
+    const ms = sm.filter(x=>x.sesi_id===s.id).map(x=>(materi.find(m=>m.id===x.materi_id)||{}).judul||'?');
+    const ps = pes.filter(x=>x.sesi_id===s.id), hadir = ps.filter(x=>x.status==='hadir').length;
+    return `<div class="card" style="cursor:pointer;${s.batal_at?'opacity:.6':''}" onclick="trnBukaSesi(${s.id})">
+      <div class="row" style="justify-content:space-between;gap:8px"><b>${trnTgl(s.tanggal)}</b>
+        <span>${trnTag(s.tipe==='penuh'?'Sesi penuh':'Pengingat', s.tipe==='penuh'?'biru':'kuning')} ${s.batal_at?trnTag('dibatalkan','merah'):''}</span></div>
+      <div style="margin-top:4px">${ms.length?ms.map(x=>`<span class="badge" style="background:#EDF6F5;color:#0F5F5A;margin-right:4px">${esc(x)}</span>`).join(''):'<span class="small muted">belum ada materi</span>'}</div>
+      <div class="small muted" style="margin-top:4px">${s.pemateri?'Pemateri '+esc(s.pemateri)+' · ':''}${s.lokasi?esc(s.lokasi)+' · ':''}dicatat ${esc(trnNama(s.dibuat_oleh))} · ${hadir} hadir${ps.length-hadir?`, ${ps.length-hadir} tidak hadir`:''} (yang Anda berhak lihat)</div></div>`;
+  }).join('');
+  $('trnBody').innerHTML = h;
+}
+
+// Form sesi baru
+let _trnF = null;
+async function trnSesiForm(){
+  if(!trnCanRecord()){ toast('Tidak berhak membuat sesi'); return; }
+  const [materi, st] = await Promise.all([trnQ(db.from('trn_materi').select('*').eq('aktif',true).order('jenis').order('judul')), trnRpc('trn_status')]);
+  _trnF = {materi, pertama:{}, pilih:new Set(), peserta:{}, divisi:''};
+  st.forEach(s=>{ if(s.pertama) _trnF.pertama[s.staff_id+'|'+s.materi_id] = true; });
+  openModal(`<div class="mhead"><h3>Sesi training baru</h3><button onclick="closeModal()">✕</button></div><div id="trnSf"></div>`);
+  trnSfRender(true);
+}
+function trnSfSimpanInput(){
+  if(!$('sfTgl')) return;
+  _trnF.tgl = $('sfTgl').value; _trnF.tipe = $('sfTipe').value; _trnF.pemateri = $('sfPem').value; _trnF.lokasi = $('sfLok').value; _trnF.catatan = $('sfCat').value;
+}
+function trnSfRender(awal){
+  const f = _trnF;
+  if(awal){ f.tgl = today(); f.tipe = 'penuh'; f.pemateri = ''; f.lokasi = ''; f.catatan = ''; }
+  else trnSfSimpanInput();
+  const layak = f.materi.filter(m=>f.tipe==='penuh' || m.ulang_bulan);
+  [...f.pilih].forEach(id=>{ if(!layak.some(m=>m.id===id)) f.pilih.delete(id); });
+  const kand = trnKandidat().filter(p=>!f.divisi || p.department===f.divisi).sort((a,b)=>a.name.localeCompare(b.name,'id'));
+  $('trnSf').innerHTML = `
+    <label>Tanggal sesi</label><input type="date" id="sfTgl" value="${f.tgl}" max="${today()}">
+    <label>Jenis sesi</label><select id="sfTipe" onchange="trnSfRender()"><option value="penuh" ${f.tipe==='penuh'?'selected':''}>Penuh (materi lengkap)</option><option value="pengingat" ${f.tipe==='pengingat'?'selected':''}>Pengingat (singkat)</option></select>
+    <div class="small muted">${f.tipe==='pengingat'?'Sesi pengingat hanya memperbarui materi yang sudah pernah diikuti penuh. Yang belum pernah sesi penuh tidak dihitung selesai.':'Hanya sesi penuh yang membuat materi dianggap selesai pertama kali.'}</div>
+    <label>Materi (maksimal 4) · dipilih ${f.pilih.size}</label>
+    <div class="card" style="padding:4px 12px;max-height:190px;overflow:auto">${layak.length?layak.map(m=>`<label class="checkline" style="margin:6px 0"><input type="checkbox" ${f.pilih.has(m.id)?'checked':''} onchange="trnSfMateri(${m.id},this)"> <span>${esc(m.judul)} <span class="small muted">· ${TRN_JENIS[m.jenis]}${m.divisi?' '+esc(m.divisi):''}</span></span></label>`).join(''):'<p class="small muted">Tidak ada materi yang cocok.</p>'}</div>
+    <label>Pemateri</label><input id="sfPem" value="${esc(f.pemateri)}">
+    <label>Lokasi</label><input id="sfLok" value="${esc(f.lokasi)}">
+    <label>Catatan (opsional)</label><input id="sfCat" value="${esc(f.catatan)}">
+    <label>Peserta</label>
+    <div class="row" style="gap:8px;margin-bottom:6px"><select id="sfDiv" onchange="trnSfDivisi(this.value)" style="flex:1">${trnDeptOpts(f.divisi,true)}</select>
+      <button class="btn btn-ghost btn-sm" onclick="trnSfSemuaHadir()">Tandai semua hadir</button></div>
+    <div class="card" style="padding:4px 12px;max-height:230px;overflow:auto">${kand.length?kand.map(p=>{
+      const v = f.peserta[p.id]||'';
+      const kurang = f.tipe==='pengingat' ? [...f.pilih].filter(mid=>!f.pertama[p.id+'|'+mid]).length : 0;
+      return `<div class="row" style="justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)">
+        <span style="flex:1">${esc(p.name)} <span class="small muted">${esc(p.department||'')}</span>${kurang?'<br><span class="small" style="color:#92400E">belum sesi penuh '+kurang+' materi, tidak dihitung</span>':''}</span>
+        <select style="width:auto;padding:4px 6px" onchange="trnSfPeserta('${p.id}',this.value)"><option value="">-</option><option value="hadir" ${v==='hadir'?'selected':''}>Hadir</option><option value="tidak_hadir" ${v==='tidak_hadir'?'selected':''}>Tidak hadir</option></select></div>`; }).join(''):'<p class="small muted">Tidak ada karyawan yang bisa Anda catat.</p>'}</div>
+    <button class="btn btn-teal" id="btnSf" style="margin-top:14px;width:100%" onclick="trnSesiSimpan(this)">Simpan sesi</button>`;
+}
+function trnSfMateri(id,el){
+  trnSfSimpanInput();
+  if(el.checked){ if(_trnF.pilih.size>=4){ el.checked=false; toast('Maksimal 4 materi per sesi'); return; } _trnF.pilih.add(id); } else _trnF.pilih.delete(id);
+  trnSfRender();
+}
+function trnSfDivisi(v){ trnSfSimpanInput(); _trnF.divisi = v; trnSfRender(); }
+function trnSfPeserta(id,v){ if(v) _trnF.peserta[id]=v; else delete _trnF.peserta[id]; }
+function trnSfSemuaHadir(){
+  trnSfSimpanInput();
+  trnKandidat().filter(p=>!_trnF.divisi || p.department===_trnF.divisi).forEach(p=>{ _trnF.peserta[p.id]='hadir'; });
+  trnSfRender();
+}
+function trnSesiSimpan(btn){ trnBusy(btn, async()=>{
+  trnSfSimpanInput(); const f = _trnF;
+  if(!f.tgl){ toast('Tanggal wajib diisi'); return; }
+  if(f.tgl>today()){ toast('Tanggal sesi tidak boleh di masa depan'); return; }
+  if(f.pilih.size<1){ toast('Pilih minimal 1 materi'); return; }
+  if(f.pilih.size>4){ toast('Maksimal 4 materi per sesi'); return; }
+  const peserta = Object.entries(f.peserta);
+  if(!peserta.length){ toast('Pilih minimal 1 peserta (hadir atau tidak hadir)'); return; }
+  const s = await trnQ(db.from('trn_sesi').insert({tanggal:f.tgl, tipe:f.tipe, pemateri:f.pemateri.trim()||null, lokasi:f.lokasi.trim()||null, catatan:f.catatan.trim()||null}).select());
+  const id = s[0].id;
+  try{
+    await trnQ(db.from('trn_sesi_materi').insert([...f.pilih].map(m=>({sesi_id:id, materi_id:m}))).select());
+    await trnQ(db.from('trn_peserta').insert(peserta.map(([staff,status])=>({sesi_id:id, staff_id:staff, status}))).select());
+  }catch(e){
+    toast('Sesi tersimpan, tetapi ada yang gagal: '+(e.message||e)+'. Lengkapi di detail sesi.');
+    closeModal(); await trnBukaSesi(id); return;
+  }
+  closeModal(); toast('Sesi training tersimpan');
+  if(_trn.tab==='sesi') trnSesiList(); else if(_trn.tab==='rekap') trnRekap();
+}); }
+
+// Detail sesi
+async function trnBukaSesi(id){
+  const [s] = await trnQ(db.from('trn_sesi').select('*').eq('id',id));
+  if(!s){ toast('Sesi tidak ditemukan'); return; }
+  const [sm, pes, materi] = await Promise.all([
+    trnQ(db.from('trn_sesi_materi').select('*').eq('sesi_id',id)),
+    trnQ(db.from('trn_peserta').select('*').eq('sesi_id',id).order('id')),
+    trnQ(db.from('trn_materi').select('id,judul,ulang_bulan,aktif'))
+  ]);
+  const edit = !s.batal_at && (trnIsMgr() || s.dibuat_oleh===me.id);
+  const adaId = new Set(pes.map(p=>p.staff_id));
+  const tambah = trnKandidat().filter(p=>!adaId.has(p.id)).sort((a,b)=>a.name.localeCompare(b.name,'id'));
+  const dipakai = new Set(sm.map(x=>x.materi_id));
+  const bisaTambahMateri = materi.filter(m=>m.aktif && !dipakai.has(m.id) && (s.tipe==='penuh' || m.ulang_bulan));
+  openModal(`<div class="mhead"><h3>Sesi ${trnTgl(s.tanggal)}</h3><button onclick="closeModal()">✕</button></div>
+    <div>${trnTag(s.tipe==='penuh'?'Sesi penuh':'Pengingat', s.tipe==='penuh'?'biru':'kuning')} ${s.batal_at?trnTag('dibatalkan','merah'):''}</div>
+    <div class="small muted" style="margin:6px 0">${s.pemateri?'Pemateri '+esc(s.pemateri)+' · ':''}${s.lokasi?esc(s.lokasi)+' · ':''}dicatat ${esc(trnNama(s.dibuat_oleh))}${s.catatan?'<br>'+esc(s.catatan):''}</div>
+    ${s.batal_at?`<div class="card" style="background:#FEE2E2"><span class="small">Dibatalkan ${trnTgl(s.batal_at)}: ${esc(s.batal_alasan||'')}</span></div>`:''}
+    <b class="small">Materi</b>
+    <div style="margin:4px 0 8px">${sm.length?sm.map(x=>`<span class="badge" style="background:#EDF6F5;color:#0F5F5A;margin:0 4px 4px 0">${esc((materi.find(m=>m.id===x.materi_id)||{}).judul||'?')}${edit?` <a href="#" onclick="event.preventDefault();trnSesiHapusMateri(${id},${x.materi_id})" style="color:inherit;text-decoration:none"> ✕</a>`:''}</span>`).join(''):'<span class="small muted">belum ada materi</span>'}</div>
+    ${edit && sm.length<4 && bisaTambahMateri.length?`<div class="row" style="gap:6px;margin-bottom:10px"><select id="sdMat" style="flex:1">${bisaTambahMateri.map(m=>`<option value="${m.id}">${esc(m.judul)}</option>`).join('')}</select><button class="btn btn-ghost btn-sm" onclick="trnSesiTambahMateri(${id})">Tambah materi</button></div>`:''}
+    <b class="small">Peserta (yang Anda berhak lihat)</b>
+    <div style="margin:4px 0">${pes.length?pes.map(p=>{ const boleh = !s.batal_at && trnBisaKelola(p.staff_id);
+      return `<div class="row" style="justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)"><span>${esc(trnNama(p.staff_id))}</span>
+        ${boleh?`<span class="row" style="gap:6px"><select style="width:auto;padding:4px 6px" onchange="trnPesertaStatus(${p.id},${id},this.value)"><option value="hadir" ${p.status==='hadir'?'selected':''}>Hadir</option><option value="tidak_hadir" ${p.status==='tidak_hadir'?'selected':''}>Tidak hadir</option></select><button class="btn btn-ghost btn-sm" onclick="trnPesertaHapus(${p.id},${id})">Hapus</button></span>`:trnTag(p.status==='hadir'?'hadir':'tidak hadir',p.status==='hadir'?'hijau':'abu')}</div>`; }).join(''):'<p class="small muted">Belum ada peserta yang tampil untuk Anda.</p>'}</div>
+    ${!s.batal_at && tambah.length?`<div class="row" style="gap:6px;margin:10px 0"><select id="sdPes" style="flex:1">${tambah.map(p=>`<option value="${p.id}">${esc(p.name)} (${esc(p.department||'-')})</option>`).join('')}</select>
+      <select id="sdSt" style="width:auto"><option value="hadir">Hadir</option><option value="tidak_hadir">Tidak hadir</option></select><button class="btn btn-ghost btn-sm" onclick="trnPesertaTambah(${id})">Tambah</button></div>`:''}
+    ${edit?`<hr style="margin:14px 0"><label>Batalkan sesi (alasan, minimal 5 huruf)</label><input id="sdAlasan" placeholder="mis. salah catat tanggal"><button class="btn btn-ghost btn-sm" style="margin-top:8px;color:#B91C1C" onclick="trnSesiBatal(this,${id})">Batalkan sesi ini</button>`:''}`);
+}
+async function trnSesiRefresh(id){ await trnBukaSesi(id); if(_trn.tab==='sesi') trnSesiList(); else if(_trn.tab==='rekap') trnRekap(); }
+function trnPesertaStatus(pid,sid,v){ trnBusy(null, async()=>{ await trnUbah(db.from('trn_peserta').update({status:v}).eq('id',pid).select()); toast('Kehadiran diperbarui'); await trnSesiRefresh(sid); }); }
+function trnPesertaHapus(pid,sid){ trnBusy(null, async()=>{ if(!confirm('Hapus peserta ini dari sesi?')) return; await trnUbah(db.from('trn_peserta').delete().eq('id',pid).select()); await trnSesiRefresh(sid); }); }
+function trnPesertaTambah(sid){ trnBusy(null, async()=>{ await trnQ(db.from('trn_peserta').insert({sesi_id:sid, staff_id:$('sdPes').value, status:$('sdSt').value}).select()); await trnSesiRefresh(sid); }); }
+function trnSesiTambahMateri(sid){ trnBusy(null, async()=>{ await trnQ(db.from('trn_sesi_materi').insert({sesi_id:sid, materi_id:Number($('sdMat').value)}).select()); await trnSesiRefresh(sid); }); }
+function trnSesiHapusMateri(sid,mid){ trnBusy(null, async()=>{ if(!confirm('Lepas materi ini dari sesi? Penyelesaian peserta untuk materi ini ikut berubah.')) return; await trnUbah(db.from('trn_sesi_materi').delete().eq('sesi_id',sid).eq('materi_id',mid).select()); await trnSesiRefresh(sid); }); }
+function trnSesiBatal(btn,sid){ trnBusy(btn, async()=>{
+  const a = ($('sdAlasan').value||'').trim();
+  if(a.length<5){ toast('Alasan pembatalan minimal 5 huruf'); return; }
+  if(!confirm('Batalkan sesi ini? Kehadirannya tidak akan dihitung lagi.')) return;
+  await trnUbah(db.from('trn_sesi').update({batal_at:new Date().toISOString(), batal_alasan:a}).eq('id',sid).select());
+  toast('Sesi dibatalkan'); await trnSesiRefresh(sid);
+}); }
+
+/* ---------- Materi ---------- */
+async function trnMateri(){
+  const [materi, tugas] = await Promise.all([
+    trnQ(db.from('trn_materi').select('*').order('judul')),
+    trnQ(db.from('trn_penugasan').select('materi_id,staff_id').is('dibatalkan_at',null))
+  ]);
+  const lihatSemua = trnIsMgr() || trnIsHrSpv();
+  const aktifBobot = j => materi.filter(m=>m.aktif && j(m)).reduce((s,m)=>s+m.bobot,0);
+  const baris = (m, totalGrup) => `<tr class="${m.aktif?'':'usr-nonaktif'}"><td data-label="Materi">${esc(m.judul)}${m.aktif?'':' <span class="small muted">(nonaktif)</span>'}${m.hanya_mulai_kerja_sejak?`<div class="small muted">hanya yang mulai kerja sejak ${trnTgl(m.hanya_mulai_kerja_sejak)}</div>`:''}</td>
+    <td data-label="Bobot">${m.bobot}</td><td data-label="Porsi">${totalGrup>0&&m.aktif?Math.round(100*m.bobot/totalGrup)+'%':'-'}</td>
+    <td data-label="Diulang">${m.ulang_bulan?'tiap '+m.ulang_bulan+' bln':'tidak'}</td>
+    ${(m.jenis==='tambahan'&&lihatSemua)?`<td data-label="Ditugaskan">${tugas.filter(t=>t.materi_id===m.id).length} orang</td>`:''}
+    <td>${trnIsMgr()?`<button class="btn btn-ghost btn-sm" onclick="trnMateriForm(${m.id})">Ubah</button>`:''}</td></tr>`;
+  const tabel = (judul, list, totalGrup, tambahan) => !list.length ? '' : `<div class="small muted" style="margin:12px 0 2px"><b>${judul}</b>${totalGrup?` · total bobot ${totalGrup}`:''}</div>
+    <div class="card" style="padding:4px 8px"><table class="respTable"><tr><th>Materi</th><th>Bobot</th><th>Porsi</th><th>Diulang</th>${(tambahan&&lihatSemua)?'<th>Ditugaskan</th>':''}<th></th></tr>${list.map(m=>baris(m,totalGrup)).join('')}</table></div>`;
+  let h = `<div class="row" style="justify-content:space-between;gap:8px;margin-bottom:6px"><span class="small muted">${materi.length} materi</span>${trnIsMgr()?`<button class="btn btn-teal btn-sm" onclick="trnMateriForm()">+ Materi</button>`:''}</div>`;
+  h += tabel('Wajib Arcelio', materi.filter(m=>m.jenis==='wajib_arcelio'), aktifBobot(m=>m.jenis==='wajib_arcelio'), false);
+  [...new Set(materi.filter(m=>m.jenis==='wajib_divisi').map(m=>m.divisi))].sort().forEach(d=>{
+    h += tabel('Wajib divisi '+(ALL_STAFF_DEPTS[d]?ALL_STAFF_DEPTS[d].label:d), materi.filter(m=>m.jenis==='wajib_divisi'&&m.divisi===d), aktifBobot(m=>m.jenis==='wajib_divisi'&&m.divisi===d), false); });
+  h += tabel('Tambahan (wajib hanya untuk yang ditugaskan)', materi.filter(m=>m.jenis==='tambahan'), 0, true);
+  if(!materi.length) h += '<p class="muted small">Belum ada materi.'+(trnIsMgr()?' Tambahkan dengan tombol "+ Materi".':'')+'</p>';
+  h += `<p class="small muted" style="margin-top:10px">Porsi dihitung terhadap total bobot kelompoknya dan dibulatkan. Persentase seseorang memakai total bobot semua materi wajib yang berlaku untuknya.</p>`;
+  $('trnBody').innerHTML = h;
+}
+
+let _trnM = null;
+async function trnMateriForm(id){
+  if(!trnIsMgr()){ toast('Hanya Owner atau Manager yang dapat mengelola materi'); return; }
+  let m = {judul:'', jenis:'wajib_arcelio', divisi:'', bobot:1, ulang_bulan:null, hanya_mulai_kerja_sejak:'', durasi_menit:null, aktif:true};
+  let dipakai = false, tugas = [];
+  if(id){
+    const r = await trnQ(db.from('trn_materi').select('*').eq('id',id)); m = r[0];
+    const u = await trnQ(db.from('trn_sesi_materi').select('sesi_id').eq('materi_id',id).limit(1)); dipakai = u.length>0;
+    tugas = await trnQ(db.from('trn_penugasan').select('id,staff_id,created_at').eq('materi_id',id).is('dibatalkan_at',null));
+  }
+  _trnM = {id:id||null, awal:m, dipakai};
+  const bb = trnCanBobot();
+  openModal(`<div class="mhead"><h3>${id?'Ubah materi':'Materi baru'}</h3><button onclick="closeModal()">✕</button></div>
+    <label>Judul materi</label><input id="mtJudul" value="${esc(m.judul)}">
+    <label>Jenis</label><select id="mtJenis" onchange="trnMtJenis()" ${dipakai?'disabled':''}>${Object.entries(TRN_JENIS).map(([k,v])=>`<option value="${k}" ${m.jenis===k?'selected':''}>${v}</option>`).join('')}</select>
+    ${dipakai?'<div class="small muted">Jenis dan divisi tidak bisa diubah karena materi sudah dipakai di sesi. Nonaktifkan lalu buat materi baru bila perlu.</div>':''}
+    <div id="mtDivBox"><label>Divisi</label><select id="mtDiv" ${dipakai?'disabled':''}>${trnDeptOpts(m.divisi||'',false)}</select></div>
+    <label>Bobot (bilangan bulat 1 sampai 10)</label><input type="number" id="mtBobot" min="1" max="10" step="1" inputmode="numeric" value="${m.bobot}" ${bb?'':'disabled'}>
+    <div class="small muted">1 = ringan, 10 = sangat penting. ${bb?'Mengubah bobot mengubah persentase karyawan yang terkena materi ini.':'Hanya Owner yang dapat mengatur bobot dan jadwal pengulangan. Materi baru dari Manager berbobot 1.'}</div>
+    <label>Ulangi setiap (bulan, kosongkan bila tidak diulang)</label><input type="number" id="mtUlang" min="1" max="60" step="1" inputmode="numeric" value="${m.ulang_bulan||''}" ${bb?'':'disabled'}>
+    <label>Berlaku hanya untuk yang mulai kerja sejak (opsional)</label><input type="date" id="mtSejak" value="${m.hanya_mulai_kerja_sejak||''}">
+    <div class="small muted">Karyawan yang tanggal mulai kerjanya belum diisi tidak terkena materi yang memakai batas ini.</div>
+    <label>Durasi (menit, opsional)</label><input type="number" id="mtDur" min="1" max="1440" step="1" inputmode="numeric" value="${m.durasi_menit||''}">
+    ${id?`<label class="checkline"><input type="checkbox" id="mtAktif" ${m.aktif?'checked':''}> Materi aktif (nonaktif = tidak dihitung)</label>`:''}
+    <button class="btn btn-teal" style="margin-top:12px;width:100%" onclick="trnMateriSimpan(this)">Simpan materi</button>
+    <div id="mtTugas"></div>`);
+  trnMtJenis();
+  if(id) trnMtTugasRender(tugas);
+}
+function trnMtJenis(){
+  const j = $('mtJenis').value; $('mtDivBox').classList.toggle('hidden', j!=='wajib_divisi');
+}
+function trnMtTugasRender(tugas){
+  const m = _trnM.awal; if(!_trnM.id || m.jenis!=='tambahan') { $('mtTugas').innerHTML=''; return; }
+  const ada = new Set(tugas.map(t=>t.staff_id));
+  const kand = trnKandidat().filter(p=>!ada.has(p.id)).sort((a,b)=>a.name.localeCompare(b.name,'id'));
+  $('mtTugas').innerHTML = `<hr style="margin:14px 0"><b class="small">Ditugaskan kepada (dihitung wajib hanya untuk orang ini)</b>
+    <div style="margin:6px 0">${tugas.length?tugas.map(t=>`<div class="row" style="justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--line)"><span>${esc(trnNama(t.staff_id))}</span>${trnBisaKelola(t.staff_id)?`<button class="btn btn-ghost btn-sm" onclick="trnBatalTugas(${t.id})">Batalkan</button>`:'<span class="small muted">di luar wewenang Anda</span>'}</div>`).join(''):'<p class="small muted">Belum ada yang ditugaskan.</p>'}</div>
+    ${kand.length?`<div class="row" style="gap:6px"><select id="mtTugasPil" style="flex:1">${kand.map(p=>`<option value="${p.id}">${esc(p.name)} (${esc(p.department||'-')})</option>`).join('')}</select><button class="btn btn-ghost btn-sm" onclick="trnTugaskan()">Tugaskan</button></div>`:''}
+    <p class="small muted" style="margin-top:6px">Kehadiran sebelum penugasan tetap dihitung. Membatalkan penugasan tidak menghapus catatan kehadiran.</p>`;
+}
+async function trnMtTugasMuat(){
+  const tugas = await trnQ(db.from('trn_penugasan').select('id,staff_id,created_at').eq('materi_id',_trnM.id).is('dibatalkan_at',null));
+  trnMtTugasRender(tugas);
+}
+function trnTugaskan(){ trnBusy(null, async()=>{ await trnQ(db.from('trn_penugasan').insert({materi_id:_trnM.id, staff_id:$('mtTugasPil').value}).select()); toast('Ditugaskan'); await trnMtTugasMuat(); }); }
+function trnBatalTugas(pid){ trnBusy(null, async()=>{ if(!confirm('Batalkan penugasan ini?')) return; await trnUbah(db.from('trn_penugasan').update({dibatalkan_at:new Date().toISOString()}).eq('id',pid).select()); toast('Penugasan dibatalkan'); await trnMtTugasMuat(); }); }
+function trnMateriSimpan(btn){ trnBusy(btn, async()=>{
+  const judul = $('mtJudul').value.trim(), jenis = $('mtJenis').value;
+  if(judul.length<3){ toast('Judul minimal 3 huruf'); return; }
+  const divisi = jenis==='wajib_divisi' ? $('mtDiv').value : null;
+  if(jenis==='wajib_divisi' && !divisi){ toast('Pilih divisi untuk materi wajib divisi'); return; }
+  const p = {judul, jenis, divisi, hanya_mulai_kerja_sejak: $('mtSejak').value||null};
+  const dur = $('mtDur').value.trim();
+  if(dur){ const d = Number(dur); if(!Number.isInteger(d) || d<1 || d>1440){ toast('Durasi harus bilangan bulat 1 sampai 1440'); return; } p.durasi_menit = d; } else p.durasi_menit = null;
+  const bb = trnCanBobot();
+  let bobotBerubah = false;
+  if(bb){
+    const b = Number($('mtBobot').value), uStr = $('mtUlang').value.trim(), u = uStr===''?null:Number(uStr);
+    if(!Number.isInteger(b) || b<1 || b>10){ toast('Bobot harus bilangan bulat 1 sampai 10'); return; }
+    if(u!==null && (!Number.isInteger(u) || u<1 || u>60)){ toast('Pengulangan harus bilangan bulat 1 sampai 60 bulan'); return; }
+    p.bobot = b; p.ulang_bulan = u;
+    if(_trnM.id) bobotBerubah = (b!==_trnM.awal.bobot) || (u!==(_trnM.awal.ulang_bulan||null));
+  }
+  if(_trnM.id){
+    if(_trnM.dipakai){ delete p.jenis; delete p.divisi; }
+    p.aktif = $('mtAktif').checked;
+    if(bobotBerubah){
+      let n = 0; try{ const r = await db.rpc('trn_jumlah_terdampak',{p_materi:_trnM.id}); n = r.data||0; }catch(e){}
+      if(!confirm(`Mengubah bobot atau jadwal pengulangan akan mempengaruhi ${n} karyawan. Perubahan ini dicatat. Lanjutkan?`)) return;
+    }
+    await trnUbah(db.from('trn_materi').update(p).eq('id',_trnM.id).select());
+    toast('Materi diperbarui');
+  } else {
+    await trnQ(db.from('trn_materi').insert(p).select());
+    toast(bb ? 'Materi tersimpan' : 'Materi tersimpan dengan bobot 1. Owner dapat menyesuaikan bobotnya.');
+  }
+  closeModal(); if(_trn.tab==='materi') trnMateri();
+}); }
+
+/* ---------- Pengaturan (Owner) ---------- */
+async function trnPengaturan(){
+  const s = _trn.set || {};
+  const log = await trnQ(db.from('trn_log').select('*').eq('tabel','trn_materi').eq('aksi','update').order('id',{ascending:false}).limit(150));
+  const ubah = log.filter(l=>l.detail && l.detail.lama && l.detail.baru && (l.detail.lama.bobot!==l.detail.baru.bobot || l.detail.lama.ulang_bulan!==l.detail.baru.ulang_bulan)).slice(0,15);
+  $('trnBody').innerHTML = `<div class="card"><b>Pengaturan training</b>
+    <label class="checkline"><input type="checkbox" id="tsMgr" ${s.manager_boleh_ubah_bobot?'checked':''}> Manager boleh mengubah bobot dan jadwal pengulangan materi</label>
+    <div class="small muted">Saat mati, hanya Owner yang bisa. Manager tetap bisa membuat materi (berbobot 1) dan mencatat sesi.</div>
+    <label>Peringatan jatuh tempo (hari sebelumnya, 0 sampai 90)</label><input type="number" id="tsHari" min="0" max="90" step="1" inputmode="numeric" value="${s.peringatan_hari??30}">
+    <button class="btn btn-teal" style="margin-top:12px" onclick="trnPengaturanSimpan(this)">Simpan</button></div>
+    <div class="card"><b>Riwayat perubahan bobot dan pengulangan</b>${ubah.length?ubah.map(l=>{ const a=l.detail.lama, b=l.detail.baru;
+      return `<div class="small" style="margin-top:6px">${trnWaktu(l.waktu)} · ${esc(trnNama(l.user_id))} · <b>${esc(b.judul)}</b>: bobot ${a.bobot} → ${b.bobot}, ulang ${a.ulang_bulan?a.ulang_bulan+' bln':'tidak'} → ${b.ulang_bulan?b.ulang_bulan+' bln':'tidak'}</div>`; }).join(''):'<p class="small muted">Belum ada perubahan.</p>'}</div>`;
+}
+function trnPengaturanSimpan(btn){ trnBusy(btn, async()=>{
+  const h = Number($('tsHari').value);
+  if(!Number.isInteger(h) || h<0 || h>90){ toast('Peringatan harus bilangan bulat 0 sampai 90 hari'); return; }
+  const mgr = $('tsMgr').checked;
+  if(mgr && !(_trn.set && _trn.set.manager_boleh_ubah_bobot) && !confirm('Izinkan Manager mengubah bobot dan jadwal pengulangan? Perubahan oleh Manager akan mengubah persentase karyawan.')) return;
+  await trnUbah(db.from('trn_settings').update({manager_boleh_ubah_bobot:mgr, peringatan_hari:h}).eq('id',1).select());
+  const r = await trnQ(db.from('trn_settings').select('*').eq('id',1)); _trn.set = r[0]||null;
+  toast('Tersimpan'); trnPengaturan();
+}); }
+
 function openDrawer(){ $('drawer').classList.add('open'); $('drawerOverlay').classList.add('open'); }
 function closeDrawer(){ $('drawer').classList.remove('open'); $('drawerOverlay').classList.remove('open'); }
 function go(p){
-  const routes = {dashboard:renderDashboard,absen:renderAbsen,log:renderLog,tiket:renderTiket,pengadaan:renderPengadaan,aset:renderAset,mtc:renderMtc,lembur:renderLembur,jadwal:renderJadwal,cuti:renderCuti,rekap:renderRekap,rekapind:renderRekapIndividu,kalabsen:renderKalAbsen,treatment:renderTreatment,checklist:renderChecklist,katalog:renderKatalog,hrd:renderHrd,users:renderUsers,tugas:renderTugas,pengumuman:renderPengumuman,quiz:renderQuiz,kuishist:renderKuisHistori,dw:renderDW,disiplin:renderDisiplin};
+  const routes = {dashboard:renderDashboard,absen:renderAbsen,log:renderLog,tiket:renderTiket,pengadaan:renderPengadaan,aset:renderAset,mtc:renderMtc,lembur:renderLembur,jadwal:renderJadwal,cuti:renderCuti,rekap:renderRekap,rekapind:renderRekapIndividu,kalabsen:renderKalAbsen,treatment:renderTreatment,checklist:renderChecklist,katalog:renderKatalog,hrd:renderHrd,users:renderUsers,tugas:renderTugas,pengumuman:renderPengumuman,quiz:renderQuiz,kuishist:renderKuisHistori,dw:renderDW,disiplin:renderDisiplin,training:renderTraining};
   if(!routes[p]) p='dashboard'; // jaga-jaga: halaman tersimpan sudah tidak ada/tidak valid lagi
   page=p;
   try{ localStorage.setItem('lastPage', p); }catch(e){} // aman kalau localStorage diblokir browser
@@ -16665,20 +17181,40 @@ async function submitTreatment(){
   const b=$('btnTr'); if(b){ b.disabled=false; b.style.opacity=''; }
   loadTreatmentRecent();
 }
+window._trView = window._trView || {per:'14h', urut:'tgl_desc', from:'', to:''};
+function trGantiTampilan(){
+  const v=window._trView; v.per=$('trPer').value; v.urut=$('trUrut').value;
+  if(v.per==='custom'){ v.from=$('trFrom')?.value||v.from; v.to=$('trTo')?.value||v.to; }
+  loadTreatmentRecent();
+}
 async function loadTreatmentRecent(){
-  const [list, pools] = await Promise.all([
-    q(db.from('treatment_logs').select('*').is('voided_at',null).gte('tanggal',addDays(today(),-14)).order('tanggal',{ascending:false}).order('created_at',{ascending:false}).limit(200)),
-    q(db.from('pool_types').select('*'))
-  ]);
+  const v=window._trView;
+  let rg = v.per==='custom' ? [v.from, v.to] : _trRange(v.per);
+  if(!rg || !rg[0] || !rg[1]){ rg = _trRange('14h'); if(v.per==='custom'){ v.from=rg[0]; v.to=rg[1]; } } // custom belum diisi: pakai 14 hari dulu, tanggal tersimpan
+  if(rg[0] > rg[1]){ toast('Tanggal "dari" tidak boleh setelah "sampai"'); rg = _trRange('14h'); v.per='14h'; }
+  let list0, pools;
+  try{
+    [list0, pools] = await Promise.all([ _xtAmbil(rg[0], rg[1], '', '', false), q(db.from('pool_types').select('*')) ]);
+  }catch(err){ const el=$('trList'); if(el) el.innerHTML='<div class="card"><p class="muted small">Gagal memuat riwayat treatment: '+esc(err.message||err)+'</p></div>'; return; }
+  const list = _trUrut(list0, v.urut);
+  const LIM = 300, tampil = list.slice(0,LIM);
+  const totalSesi = list.reduce((s,x)=>s+x.jumlah_sesi,0);
   const canVoid = isMgr();
-  let h = `<div class="card"><h3>14 hari terakhir</h3>`;
-  h += list.length ? `<table class="respTable"><tr><th>Tanggal</th><th>Pelaksana</th><th>Kolam</th><th>Sesi</th><th>Dicatat oleh</th><th></th></tr>`+
-    list.map(x=>`<tr><td data-label="Tanggal">${fdate(x.tanggal)}</td><td data-label="Pelaksana">${esc(_tgName(x))}${x.pelaksana_tipe==='karyawan'?' <span class="small muted">(karyawan)</span>':''}</td>
+  const lbl = (TR_PERIODE.find(x=>x[0]===v.per)||[,''])[1];
+  let h = `<div class="card"><h3>Riwayat treatment</h3>
+    <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
+      <div><label style="margin:0">Periode</label><select id="trPer" onchange="trGantiTampilan()">${_trOpt(TR_PERIODE,v.per)}</select></div>
+      <div><label style="margin:0">Urutkan</label><select id="trUrut" onchange="trGantiTampilan()">${_trOpt(TR_URUT,v.urut)}</select></div>
+    </div>
+    ${v.per==='custom'?`<div class="row" style="gap:8px;margin-top:8px"><input type="date" id="trFrom" value="${esc(rg[0])}" onchange="trGantiTampilan()"><input type="date" id="trTo" value="${esc(rg[1])}" onchange="trGantiTampilan()"></div>`:''}
+    <p class="small muted" style="margin:8px 0">${fdate(rg[0])} – ${fdate(rg[1])} · ${list.length} catatan · <b>${totalSesi}</b> sesi${list.length>LIM?` · ditampilkan ${LIM} pertama, gunakan Export Data untuk semuanya`:''}</p>`;
+  h += tampil.length ? `<table class="respTable"><tr><th>Tanggal</th><th>Pelaksana</th><th>Kolam</th><th>Sesi</th><th>Dicatat oleh</th><th></th></tr>`+
+    tampil.map(x=>`<tr><td data-label="Tanggal">${fdate(x.tanggal)}</td><td data-label="Pelaksana">${esc(_tgName(x))}${x.pelaksana_tipe==='karyawan'?' <span class="small muted">(karyawan)</span>':''}</td>
       <td data-label="Kolam">${esc(pools.find(p=>p.id===x.pool_type_id)?.name||'-')}</td><td data-label="Sesi">${x.jumlah_sesi}</td>
       <td data-label="Dicatat oleh">${uname(x.created_by)}</td>
       <td>${canVoid?`<button class="btn btn-ghost btn-sm" onclick="voidTreatment(${x.id})">Batalkan</button>`:''}</td></tr>`).join('')+`</table>`
-    : '<p class="muted small">Belum ada catatan.</p>';
-  $('trList').innerHTML = h + '</div>';
+    : '<p class="muted small">Belum ada catatan pada periode ini.</p>';
+  const el=$('trList'); if(el) el.innerHTML = h + '</div>';
 }
 async function voidTreatment(id){
   if(!isMgr()){ toast('Hanya Manager/Owner yang dapat membatalkan catatan treatment'); return; }
@@ -16738,19 +17274,52 @@ async function exportKehadiranExcel(){
   XLSX.utils.book_append_sheet(wb, ws, 'Kehadiran');
   XLSX.writeFile(wb, `Riwayat_Kehadiran_${m}.xlsx`);
 }
+/* ---- Periode & pengurutan treatment (dipakai layar Catat Treatment dan Export) ---- */
+const TR_PERIODE = [['hari_ini','Hari ini'],['7h','7 hari terakhir'],['14h','14 hari terakhir'],['bulan_ini','Bulan ini'],['bulan_lalu','Bulan lalu'],['3b','3 bulan terakhir'],['tahun_ini','Tahun ini'],['custom','Pilih tanggal sendiri']];
+const TR_URUT = [['tgl_desc','Tanggal: terbaru dulu'],['tgl_asc','Tanggal: terlama dulu'],['orang','Nama orang (A–Z), lalu tanggal']];
+function _trYM(y,mo,n){ const d=new Date(y,mo-1+n,1); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); }
+function _trRange(k){
+  const t=today(), y=Number(t.slice(0,4)), mo=Number(t.slice(5,7));
+  if(k==='hari_ini') return [t,t];
+  if(k==='7h') return [addDays(t,-6),t];
+  if(k==='14h') return [addDays(t,-14),t];
+  if(k==='bulan_ini') return [t.slice(0,7)+'-01', lastDayOfMonth(t.slice(0,7))];
+  if(k==='bulan_lalu'){ const m=_trYM(y,mo,-1); return [m+'-01', lastDayOfMonth(m)]; }
+  if(k==='3b') return [_trYM(y,mo,-2)+'-01', t];
+  if(k==='tahun_ini') return [y+'-01-01', t];
+  return null; // custom
+}
+const _trOpt = (arr,sel)=>arr.map(([v,l])=>`<option value="${v}"${v===sel?' selected':''}>${l}</option>`).join('');
+// Urutan selalu deterministik: pada nama yang sama atau tanggal yang sama, urut lanjut ke id.
+function _trUrut(list, mode, poolName){
+  const nm = x=>_tgName(x).toLowerCase();
+  const byTglDesc=(a,b)=> (b.tanggal<a.tanggal?-1:b.tanggal>a.tanggal?1:0) || (b.id-a.id);
+  const byTglAsc =(a,b)=> (a.tanggal<b.tanggal?-1:a.tanggal>b.tanggal?1:0) || (a.id-b.id);
+  const arr=[...list];
+  if(mode==='tgl_asc') return arr.sort(byTglAsc);
+  if(mode==='orang') return arr.sort((a,b)=> nm(a).localeCompare(nm(b),'id') || byTglDesc(a,b));
+  return arr.sort(byTglDesc);
+}
 async function exportTreatmentModal(){
   if(!bolehTreatment()){ toast('Tidak berhak mengekspor data treatment'); return; }
   const pools = await q(db.from('pool_types').select('*').order('sort_order'));
-  const t = today();
+  const [f0,t0] = _trRange('bulan_ini');
   openModal(`<div class="mhead"><h3>Export Data Treatment</h3><button onclick="closeModal()">✕</button></div>
-    <label>Dari Tanggal</label><input type="date" id="xtFrom" value="${t.slice(0,8)}01">
-    <label>Sampai Tanggal</label><input type="date" id="xtTo" value="${t}">
+    <label>Periode</label><select id="xtPer" onchange="xtGantiPeriode()">${_trOpt(TR_PERIODE,'bulan_ini')}</select>
+    <div class="row" style="gap:8px"><div style="flex:1"><label>Dari</label><input type="date" id="xtFrom" value="${f0}" oninput="xtTanggalManual()"></div>
+      <div style="flex:1"><label>Sampai</label><input type="date" id="xtTo" value="${t0}" oninput="xtTanggalManual()"></div></div>
     <label>Kolam</label><select id="xtPool"><option value="">Semua Kolam</option>${pools.map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select>
     <label>Pelaksana</label><select id="xtTipe"><option value="">Semua (orang luar + karyawan)</option><option value="luar">Orang luar saja</option><option value="karyawan">Karyawan saja</option></select>
+    <label>Urutan sheet Rincian</label><select id="xtUrut">${_trOpt(TR_URUT,'tgl_asc')}</select>
     ${isMgr()?`<label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="xtBatal" style="width:auto"> Sertakan catatan yang dibatalkan (sheet terpisah)</label>`:''}
-    <p class="small muted" style="margin-top:10px">Isi file: sheet <b>Rekap</b> (total sesi per pelaksana per kolam) dan <b>Rincian</b> (per catatan). Catatan yang dibatalkan tidak ikut dihitung di Rekap.</p>
+    <p class="small muted" style="margin-top:10px">Isi file: sheet <b>Rekap</b> (total sesi per pelaksana per kolam, urut nama) dan <b>Rincian</b> (per catatan, urut sesuai pilihan di atas). Catatan yang dibatalkan tidak ikut dihitung di Rekap.</p>
     <button class="btn btn-teal" id="btnXt" style="margin-top:14px;width:100%" onclick="exportTreatmentRange()">⬇ Export Excel</button>`);
 }
+function xtGantiPeriode(){
+  const r=_trRange($('xtPer').value); if(!r) return; // "Pilih tanggal sendiri": biarkan tanggal apa adanya
+  $('xtFrom').value=r[0]; $('xtTo').value=r[1];
+}
+function xtTanggalManual(){ const s=$('xtPer'); if(s) s.value='custom'; }
 async function _xtAmbil(from,to,poolId,tipe,batal){
   // PostgREST membatasi jumlah baris per permintaan, jadi ambil per halaman sampai habis
   const out=[]; const PAGE=1000;
@@ -16773,27 +17342,33 @@ async function exportTreatmentRange(){
   if(!lockBtn($('btnXt'))) return;
   try{
     await ensureXlsx();
-    const poolId=$('xtPool').value, tipe=$('xtTipe').value, withBatal=!!$('xtBatal')?.checked && isMgr();
+    const poolId=$('xtPool').value, tipe=$('xtTipe').value, urut=$('xtUrut').value, withBatal=!!$('xtBatal')?.checked && isMgr();
     const [list, pools, batal] = await Promise.all([
       _xtAmbil(from,to,poolId,tipe,false),
       q(db.from('pool_types').select('*')),
       withBatal ? _xtAmbil(from,to,poolId,tipe,true) : Promise.resolve([])
     ]);
-    if(!list.length && !batal.length){ toast('Tidak ada data pada filter ini'); return; }
+    if(!list.length && !batal.length){ toast('Tidak ada data pada periode dan filter ini'); return; }
     const pn = id=>pools.find(p=>p.id===id)?.name||'-';
     const st = x=>x.pelaksana_tipe==='karyawan'?'Karyawan':'Orang luar';
-    const detail = list.map(x=>({Tanggal:x.tanggal, Pelaksana:_tgName(x), Status:st(x), Kolam:pn(x.pool_type_id),
+    const detail = _trUrut(list,urut).map(x=>({Tanggal:x.tanggal, Pelaksana:_tgName(x), Status:st(x), Kolam:pn(x.pool_type_id),
       'Jumlah Sesi':x.jumlah_sesi, 'Dicatat oleh':uname(x.created_by), 'Waktu Dicatat':fdt(x.created_at), Catatan:x.catatan||''}));
     const rk={};
     list.forEach(x=>{ const k=_tgKey(x)+'|'+x.pool_type_id;
       rk[k]=rk[k]||{Pelaksana:_tgName(x), Status:st(x), Kolam:pn(x.pool_type_id), 'Jumlah Sesi':0}; rk[k]['Jumlah Sesi']+=x.jumlah_sesi; });
-    const rekap = Object.values(rk).sort((a,b)=>a.Pelaksana.localeCompare(b.Pelaksana)||a.Kolam.localeCompare(b.Kolam));
+    const rekap = Object.values(rk).sort((a,b)=>a.Pelaksana.localeCompare(b.Pelaksana,'id')||a.Kolam.localeCompare(b.Kolam,'id'));
     const total = list.reduce((s,x)=>s+x.jumlah_sesi,0);
     rekap.push({Pelaksana:'TOTAL', Status:'', Kolam:'', 'Jumlah Sesi':total});
     const wb = XLSX.utils.book_new();
+    const info = [{Keterangan:'Periode', Nilai:fdate(from)+' s/d '+fdate(to)},
+      {Keterangan:'Kolam', Nilai:poolId?pn(Number(poolId)):'Semua'},
+      {Keterangan:'Pelaksana', Nilai:tipe==='luar'?'Orang luar':tipe==='karyawan'?'Karyawan':'Semua'},
+      {Keterangan:'Total catatan', Nilai:list.length}, {Keterangan:'Total sesi', Nilai:total},
+      {Keterangan:'Diekspor', Nilai:fdt(new Date().toISOString())+' oleh '+uname(me.id)}];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(info), 'Info');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rekap), 'Rekap');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(detail), 'Rincian');
-    if(withBatal) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(batal.map(x=>({Tanggal:x.tanggal, Pelaksana:_tgName(x), Status:st(x), Kolam:pn(x.pool_type_id),
+    if(withBatal) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(_trUrut(batal,urut).map(x=>({Tanggal:x.tanggal, Pelaksana:_tgName(x), Status:st(x), Kolam:pn(x.pool_type_id),
       'Jumlah Sesi':x.jumlah_sesi, 'Dicatat oleh':uname(x.created_by), 'Dibatalkan oleh':x.voided_by?uname(x.voided_by):'', 'Waktu Batal':x.voided_at?fdt(x.voided_at):'', 'Alasan Batal':x.void_reason||''}))), 'Dibatalkan');
     XLSX.writeFile(wb, `Treatment_${from}_sd_${to}.xlsx`);
     toast('✅ Export selesai: '+list.length+' catatan, '+total+' sesi');
@@ -17051,6 +17626,7 @@ async function renderUsers(){
   profilesCache = await q(db.from('profiles').select('*').order('created_at'));
   const acctShifts = await q(db.from('shifts').select('*').eq('department','ACC').eq('active',true).order('sort_order'));
   const cari = (window._userCari||'').trim();
+  const adaMulai = profilesCache.some(p=>'tanggal_mulai_kerja' in p); // kolom ada setelah opslog-training.sql dijalankan
 
   // Satu baris tabel per pengguna (isi sama seperti sebelumnya)
   const baris = (p) => `<tr class="${p.active?'':'usr-nonaktif'}">
@@ -17059,12 +17635,13 @@ async function renderUsers(){
       <td data-label="Role"><select id="ur-${p.id}" style="padding:5px 8px">${Object.entries(ROLES).map(([k,v])=>`<option value="${k}" ${p.role===k?'selected':''}>${v}</option>`).join('')}</select></td>
       <td data-label="Dept"><select id="ud-${p.id}" style="padding:5px 8px"><option value="">-</option>${Object.entries(ALL_STAFF_DEPTS).map(([k,v])=>`<option value="${k}" ${p.department===k?'selected':''}>${v.label}</option>`).join('')}</select></td>
       <td data-label="Tgl Lahir"><input type="date" id="ub-${p.id}" value="${p.birth_date||''}" style="padding:5px 8px"></td>
+      ${adaMulai?`<td data-label="Mulai Kerja"><input type="date" id="um-${p.id}" value="${p.tanggal_mulai_kerja||''}" max="${today()}" style="padding:5px 8px"></td>`:''}
       ${isMgr()?`<td data-label="Boleh Setujui Lembur">${p.role==='spv'?`<label class="toggle"><input type="checkbox" id="uc-${p.id}" ${p.can_approve_lembur?'checked':''}><span class="slider"></span></label>`:'<span class="small muted">-</span>'}</td>`:''}
       ${isHrdOrMgr()?`<td data-label="Shift Tetap (Accounting)">${p.department==='ACC'?`<select id="uss-${p.id}" style="padding:5px 8px"><option value="">- belum diatur -</option>${acctShifts.map(s=>`<option value="${s.id}" ${p.default_shift_id===s.id?'selected':''}>${esc(s.shift_name)}</option>`).join('')}</select>`:'<span class="small muted">-</span>'}</td>
       <td data-label="Cuti Aktif"><label class="toggle"><input type="checkbox" id="uce-${p.id}" ${p.cuti_enabled?'checked':''}><span class="slider"></span></label></td>`:''}
       <td data-label="Aktif"><label class="toggle"><input type="checkbox" id="ua-${p.id}" ${p.active?'checked':''}><span class="slider"></span></label></td>
       <td><button class="btn-sm btn-teal" style="width:100%" onclick="saveUser('${p.id}')">Simpan</button></td></tr>`;
-  const kepala = `<tr><th>Nama</th><th>Username</th><th>Role</th><th>Dept</th><th>Tgl Lahir</th>${isMgr()?'<th>Boleh Setujui Lembur</th>':''}${isHrdOrMgr()?'<th>Shift Tetap (Accounting)</th><th>Cuti Aktif</th>':''}<th>Aktif</th><th></th></tr>`;
+  const kepala = `<tr><th>Nama</th><th>Username</th><th>Role</th><th>Dept</th><th>Tgl Lahir</th>${adaMulai?'<th>Mulai Kerja</th>':''}${isMgr()?'<th>Boleh Setujui Lembur</th>':''}${isHrdOrMgr()?'<th>Shift Tetap (Accounting)</th><th>Cuti Aktif</th>':''}<th>Aktif</th><th></th></tr>`;
 
   // Urutan di dalam departemen: SPV dulu, lalu nama
   const urutRole = r => ({owner:0, manager:1, spv:2, staff:3}[r] ?? 4);
@@ -17121,6 +17698,8 @@ async function saveUser(id){
   }
   const upd = {name:$('un-'+id).value.trim(), username: usernameRaw||null, role:$('ur-'+id).value,
     department:$('ud-'+id).value||null, birth_date: $('ub-'+id).value||null, active:$('ua-'+id).checked};
+  const umEl = $('um-'+id);
+  if(umEl) upd.tanggal_mulai_kerja = umEl.value || null; // hanya ada di DOM bila kolomnya sudah dibuat
   const cbEl = $('uc-'+id);
   if(cbEl) upd.can_approve_lembur = cbEl.checked; // hanya ada di DOM untuk viewer Manager/Owner
   const ssEl = $('uss-'+id);
