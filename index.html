@@ -11503,13 +11503,424 @@ async function trnCekTertunda(){
   }catch(e){ /* diam */ }
 }
 
+/* ---------- Jadwal & Alokasi training ---------- */
+// Jadwal training (rencana tanggal) dan alokasi materi per karyawan (tambah / bebaskan).
+// Semua aturan ditegakkan di database (opslog-training-jadwal-alokasi.sql); layar hanya menampilkan
+// dan mengirim. Bila database menolak, pesannya ditampilkan apa adanya.
+const TRN_JSTATUS = {menunggu:['Menunggu persetujuan','kuning'], disetujui:['Disetujui','hijau'], ditolak:['Ditolak','merah'], dibatalkan:['Dibatalkan','abu'], selesai:['Selesai dicatat','biru']};
+const trnJam = t => t ? String(t).slice(0,5) : '';
+const trnJamRentang = j => { const a = trnJam(j.jam_mulai), b = trnJam(j.jam_selesai); return a ? (b ? a+'–'+b : a) : ''; };
+const trnTglPanjang = d => d ? new Date(String(d).slice(0,10)+'T00:00:00').toLocaleDateString('id-ID',{weekday:'long',day:'numeric',month:'long',year:'numeric'}) : '-';
+const trnBisaJadwal = () => trnIsMgr() || trnIsHrSpv();
+const trnJudulMateri = (materi,id) => (materi.find(m=>m.id===id)||{}).judul || '?';
+function trnErr2(error){
+  const m = (error && error.message) || String(error);
+  if(/trn_jadwal|trn_alokasi|trn_jadwal_terdekat|trn_jadwal_buat/.test(m) && /does not exist|schema cache|Could not find|PGRST20|42P01|42883/i.test(m+' '+((error&&error.code)||'')))
+    return new Error('Jadwal & Alokasi training belum diaktifkan. Jalankan opslog-training-jadwal-alokasi.sql di database Opslog.');
+  return trnErr(error);
+}
+async function trnQ2(promise){ const {data,error} = await promise; if(error) throw trnErr2(error); return data; }
+async function trnUbah2(promise){ const d = await trnQ2(promise); if(!d || !d.length) throw new Error('Tidak ada yang berubah. Kemungkinan Anda tidak berhak, hari H sudah lewat, atau datanya sudah berubah. Muat ulang halaman lalu coba lagi.'); return d; }
+async function trnRpc2(fn,args){ const {data,error} = await db.rpc(fn,args||{}); if(error) throw trnErr2(error); return data; }
+function trnRefreshJA(){ if(_trn.tab==='jadwal') trnJadwal(); else if(_trn.tab==='alokasi') trnAlokasi(); else if(_trn.tab==='rekap') trnRekap(); else if(_trn.tab==='saya') trnSaya(); }
+
+/* ===== JADWAL ===== */
+async function trnJdMuat(){
+  const jd = await trnQ2(db.from('trn_jadwal').select('*').order('tanggal',{ascending:false}).order('id',{ascending:false}).limit(200));
+  const ids = jd.map(x=>x.id);
+  const [jm, un, materi] = await Promise.all([
+    ids.length ? trnSemua(()=>db.from('trn_jadwal_materi').select('*').in('jadwal_id',ids).order('jadwal_id')) : Promise.resolve([]),
+    ids.length ? trnSemua(()=>db.from('trn_jadwal_undangan').select('*').in('jadwal_id',ids).order('jadwal_id')) : Promise.resolve([]),
+    trnQ(db.from('trn_materi').select('id,judul,jenis,divisi,bobot,ulang_bulan,aktif').order('judul'))
+  ]);
+  return {jd, jm, un, materi};
+}
+function trnJdKartu(x, d){
+  const ms = d.jm.filter(m=>m.jadwal_id===x.id).map(m=>trnJudulMateri(d.materi,m.materi_id));
+  const n = d.un.filter(u=>u.jadwal_id===x.id).length;
+  const st = TRN_JSTATUS[x.status] || ['?','abu'];
+  const lewat = x.status==='disetujui' && x.tanggal < today();
+  return `<div class="card" style="cursor:pointer${x.status==='ditolak'||x.status==='dibatalkan'?';opacity:.65':''}" onclick="trnJdBuka(${x.id})">
+    <div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap"><b>${esc(trnTglPanjang(x.tanggal))}${trnJamRentang(x)?' · '+trnJamRentang(x):''}</b>
+      <span>${trnTag(st[0],st[1])}${x.tipe==='pengingat'?' '+trnTag('Pengingat','kuning'):''}${x.tanggal===today()&&x.status==='disetujui'?' '+trnTag('Hari ini','biru'):''}${lewat?' '+trnTag('Perlu dicatat','merah'):''}</span></div>
+    <div style="margin-top:4px">${ms.map(t=>`<span class="badge" style="background:#EDF6F5;color:#0F5F5A;margin:0 4px 4px 0">${esc(t)}</span>`).join('')||'<span class="small muted">tanpa materi</span>'}</div>
+    <div class="small muted">${x.lokasi?esc(x.lokasi)+' · ':''}${x.pemateri?'Pemateri '+esc(x.pemateri)+' · ':''}${n} peserta diundang${x.diajukan_oleh?' · oleh '+esc(trnNama(x.diajukan_oleh)):''}</div></div>`;
+}
+async function trnJadwal(){
+  const d = await trnJdMuat(); _trn.jd = d;
+  const t0 = today();
+  const menunggu = d.jd.filter(x=>x.status==='menunggu');
+  const perlu = d.jd.filter(x=>x.status==='disetujui' && x.tanggal<=t0);
+  const akan = d.jd.filter(x=>x.status==='disetujui' && x.tanggal>t0).sort((a,b)=>a.tanggal.localeCompare(b.tanggal)||String(a.jam_mulai||'').localeCompare(String(b.jam_mulai||'')));
+  const riwayat = d.jd.filter(x=>['selesai','ditolak','dibatalkan'].includes(x.status)).slice(0,30);
+  const bag = (judul, list, ket) => list.length ? `<div class="small muted" style="margin:14px 0 4px"><b>${judul}</b> · ${list.length}${ket?' · '+ket:''}</div>${list.map(x=>trnJdKartu(x,d)).join('')}` : '';
+  let h = `<div class="row" style="justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+    <span class="small muted">${!trnBisaJadwal()?'Jadwal training yang melibatkan staf divisi Anda.':trnIsMgr()?'Jadwal yang Anda buat langsung berlaku.':'Jadwal yang Anda ajukan baru terlihat karyawan setelah disetujui Owner/Manager.'}</span>
+    ${trnBisaJadwal()?'<button class="btn btn-teal btn-sm" onclick="trnJfBuka()">+ Jadwal baru</button>':''}</div>`;
+  h += bag('Menunggu persetujuan', menunggu, trnIsMgr()?'buka untuk menyetujui atau menolak':'');
+  h += bag('Perlu dicatat hasilnya', perlu, trnBisaJadwal()?'hari H sudah tiba, tandai siapa yang hadir':'');
+  h += bag('Akan datang', akan, '');
+  h += bag('Riwayat', riwayat, '30 terakhir');
+  if(!d.jd.length) h += '<p class="muted small">Belum ada jadwal training'+(trnBisaJadwal()?'. Buat dengan tombol "+ Jadwal baru".':'.')+'</p>';
+  $('trnBody').innerHTML = h;
+}
+
+/* ---- detail jadwal ---- */
+async function trnJdBuka(id){
+  const [r, jm, un, materi] = await Promise.all([
+    trnQ2(db.from('trn_jadwal').select('*').eq('id',id)),
+    trnQ2(db.from('trn_jadwal_materi').select('*').eq('jadwal_id',id)),
+    trnQ2(db.from('trn_jadwal_undangan').select('*').eq('jadwal_id',id)),
+    trnQ(db.from('trn_materi').select('id,judul,jenis,ulang_bulan,aktif'))
+  ]);
+  const x = r[0]; if(!x){ toast('Jadwal tidak ditemukan'); return; }
+  const t0 = today(), st = TRN_JSTATUS[x.status]||['?','abu'];
+  const mgr = trnIsMgr(), hr = trnIsHrSpv();
+  const boleh = ['menunggu','disetujui'].includes(x.status) && x.tanggal>=t0 && (mgr || (hr && x.status==='menunggu' && x.diajukan_oleh===me.id));
+  const bisaCatat = x.status==='disetujui' && x.tanggal<=t0 && (mgr||hr);
+  const bisaBatal = (mgr && ['menunggu','disetujui'].includes(x.status)) || (hr && x.status==='menunggu' && x.diajukan_oleh===me.id);
+  const diundang = new Set(un.map(u=>u.staff_id));
+  let sesiPes = [];
+  if(x.status==='selesai' && x.sesi_id) sesiPes = await trnQ(db.from('trn_peserta').select('staff_id,status').eq('sesi_id',x.sesi_id)).catch(()=>[]);
+  const stPes = {}; sesiPes.forEach(p=>stPes[p.staff_id]=p.status);
+  const nama = id2 => esc(trnNama(id2));
+  const kand = trnKandidat().filter(p=>!diundang.has(p.id)).sort((a,b)=>a.name.localeCompare(b.name,'id'));
+  let h = `<div class="mhead"><h3>Jadwal training</h3><button onclick="closeModal()">✕</button></div>
+    <div><b>${esc(trnTglPanjang(x.tanggal))}</b>${trnJamRentang(x)?' · '+trnJamRentang(x):''}</div>
+    <div style="margin:4px 0">${trnTag(st[0],st[1])}${x.tipe==='pengingat'?' '+trnTag('Sesi pengingat','kuning'):''}${x.tanggal===t0&&x.status==='disetujui'?' '+trnTag('Hari ini','biru'):''}</div>
+    <div class="small muted">${x.lokasi?'Lokasi '+esc(x.lokasi)+' · ':''}${x.pemateri?'Pemateri '+esc(x.pemateri)+' · ':''}${x.diajukan_oleh?(x.status==='menunggu'?'diajukan ':'dibuat ')+esc(trnNama(x.diajukan_oleh)):''}${x.catatan?'<br>'+esc(x.catatan):''}</div>
+    ${x.alasan_putus?`<div class="card" style="background:#FEF3C7;padding:8px 12px;margin-top:8px"><span class="small">${x.status==='dibatalkan'?'Dibatalkan':'Catatan'}: ${esc(x.alasan_putus)}</span></div>`:''}
+    <b class="small" style="display:block;margin-top:10px">Materi</b>
+    <div style="margin:4px 0 8px">${jm.map(m=>`<span class="badge" style="background:#EDF6F5;color:#0F5F5A;margin:0 4px 4px 0">${esc(trnJudulMateri(materi,m.materi_id))}</span>`).join('')||'<span class="small muted">-</span>'}</div>
+    <b class="small">Peserta diundang · ${un.length}</b>`;
+  if(bisaCatat){
+    h += `<div class="small muted" style="margin:4px 0">Hari H sudah tiba. Tandai SEMUA peserta, lalu simpan. Hasilnya langsung masuk ke persentase tiap karyawan.</div>
+      <div class="row" style="margin-bottom:6px"><button class="btn btn-ghost btn-sm" onclick="trnJdSemuaHadir()">Tandai semua hadir</button></div>
+      <div id="jdPes">${un.map(u=>`<div class="row" style="justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)"><span>${nama(u.staff_id)} <span class="small muted">${esc((profilesCache.find(p=>p.id===u.staff_id)||{}).department||'')}</span></span>
+        <select class="jdSt" data-sid="${u.staff_id}" style="width:auto;padding:4px 6px"><option value="">— pilih —</option><option value="hadir">Hadir</option><option value="tidak_hadir">Tidak hadir</option></select></div>`).join('')}</div>
+      <button class="btn btn-teal" style="margin-top:10px;width:100%" onclick="trnJdCatat(${x.id},this)">Simpan hasil training</button>`;
+  } else {
+    h += `<div style="margin:4px 0">${un.length?un.map(u=>{
+      const s = stPes[u.staff_id];
+      return `<div class="row" style="justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)"><span>${nama(u.staff_id)} <span class="small muted">${esc((profilesCache.find(p=>p.id===u.staff_id)||{}).department||'')}</span></span>
+        <span>${s==='hadir'?trnTag('Hadir','hijau'):s==='tidak_hadir'?trnTag('Tidak hadir','merah'):''}${boleh?` <a href="#" style="color:#B91C1C" onclick="event.preventDefault();trnJdUndanganHapus(${x.id},'${u.staff_id}')">✕</a>`:''}</span></div>`;
+    }).join(''):'<span class="small muted">belum ada</span>'}</div>`;
+  }
+  if(boleh){
+    h += `<div class="row" style="gap:6px;margin:8px 0">${kand.length?`<select id="jdTambah" style="flex:1">${kand.map(p=>`<option value="${p.id}">${esc(p.name)} (${esc(p.department||'-')})</option>`).join('')}</select>
+      <button class="btn btn-ghost btn-sm" onclick="trnJdUndanganTambah(${x.id},this)">Undang</button>`:'<span class="small muted">Semua karyawan sudah diundang.</span>'}</div>
+      <div class="row" style="margin-bottom:6px"><button class="btn btn-ghost btn-sm" onclick="trnJdUndangYangBelum(${x.id},this)">+ Undang yang belum selesai materi ini</button></div>
+      <button class="btn btn-ghost btn-sm" onclick="trnJdEditForm(${x.id})">✎ Ubah tanggal / jam / lokasi</button>`;
+  } else if(['menunggu','disetujui'].includes(x.status) && x.tanggal<t0 && !bisaCatat){
+    h += `<p class="small muted" style="margin-top:8px">Hari H sudah lewat, isi jadwal terkunci.</p>`;
+  }
+  if(x.status==='menunggu' && mgr){
+    h += `<div class="row" style="gap:8px;margin-top:12px"><button class="btn btn-teal" style="flex:1" onclick="trnJdPutus(${x.id},'disetujui',this)">✓ Setujui</button>
+      <button class="btn btn-ghost" style="flex:1;color:#B91C1C" onclick="trnJdPutus(${x.id},'ditolak',this)">Tolak</button></div>`;
+  }
+  if(x.status==='selesai' && x.sesi_id) h += `<div style="margin-top:10px"><button class="btn btn-ghost btn-sm" onclick="trnBukaSesi(${x.sesi_id})">Buka sesi yang tercatat</button></div>`;
+  if(bisaBatal){
+    h += `<hr style="margin:14px 0"><label>Batalkan jadwal (alasan, minimal 5 huruf)</label><input id="jdAlasan" placeholder="mis. pemateri berhalangan">
+      <button class="btn btn-ghost btn-sm" style="margin-top:8px;color:#B91C1C" onclick="trnJdBatal(${x.id},this)">Batalkan jadwal ini</button>`;
+  }
+  openModal(h);
+}
+function trnJdSemuaHadir(){ document.querySelectorAll('.jdSt').forEach(s=>{ s.value = 'hadir'; }); }
+function trnJdCatat(id, btn){ trnBusy(btn, async()=>{
+  const sel = [...document.querySelectorAll('.jdSt')];
+  if(sel.some(s=>!s.value)) throw new Error('Tandai semua peserta (hadir atau tidak hadir) dulu');
+  const hadir = sel.filter(s=>s.value==='hadir').map(s=>s.dataset.sid), tidak = sel.filter(s=>s.value==='tidak_hadir').map(s=>s.dataset.sid);
+  const sesi = await trnRpc2('trn_jadwal_selesaikan',{p_id:id, p_hadir:hadir, p_tidak_hadir:tidak});
+  toast(`Hasil tersimpan: ${hadir.length} hadir, ${tidak.length} tidak hadir`);
+  closeModal(); trnRefreshJA(); return sesi;
+}); }
+function trnJdPutus(id, status, btn){ trnBusy(btn, async()=>{
+  let alasan = null;
+  if(status==='ditolak'){ alasan = prompt('Catatan penolakan (boleh dikosongkan):'); if(alasan===null) return; }
+  await trnUbah2(db.from('trn_jadwal').update({status, alasan_putus: alasan||null}).eq('id',id).select());
+  toast(status==='disetujui'?'Jadwal disetujui, karyawan yang diundang akan melihatnya':'Jadwal ditolak');
+  closeModal(); trnRefreshJA();
+}); }
+function trnJdBatal(id, btn){ trnBusy(btn, async()=>{
+  const a = ($('jdAlasan').value||'').trim();
+  if(a.length<5) throw new Error('Alasan pembatalan minimal 5 huruf');
+  await trnUbah2(db.from('trn_jadwal').update({status:'dibatalkan', alasan_putus:a}).eq('id',id).select());
+  toast('Jadwal dibatalkan'); closeModal(); trnRefreshJA();
+}); }
+function trnJdUndanganTambah(id, btn){ trnBusy(btn, async()=>{
+  const sid = $('jdTambah') && $('jdTambah').value; if(!sid) return;
+  await trnQ2(db.from('trn_jadwal_undangan').insert({jadwal_id:id, staff_id:sid}).select());
+  toast('Peserta ditambahkan'); await trnJdBuka(id); trnRefreshJA();
+}); }
+function trnJdUndanganHapus(id, sid){ trnBusy(null, async()=>{
+  if(!confirm('Keluarkan dari daftar undangan?')) return;
+  const dihapus = await trnQ2(db.from('trn_jadwal_undangan').delete().eq('jadwal_id',id).eq('staff_id',sid).select());
+  if(!dihapus.length) throw new Error('Tidak bisa menghapus. Mungkin ini peserta terakhir atau jadwal sudah terkunci.');
+  toast('Peserta dikeluarkan'); await trnJdBuka(id); trnRefreshJA();
+}); }
+function trnJdUndangYangBelum(id, btn){ trnBusy(btn, async()=>{
+  const [jm, un, rk] = await Promise.all([
+    trnQ2(db.from('trn_jadwal_materi').select('materi_id').eq('jadwal_id',id)),
+    trnQ2(db.from('trn_jadwal_undangan').select('staff_id').eq('jadwal_id',id)),
+    trnRpc('trn_status')
+  ]);
+  const [j] = await trnQ2(db.from('trn_jadwal').select('tipe').eq('id',id));
+  const mset = new Set(jm.map(m=>m.materi_id)), ada = new Set(un.map(u=>u.staff_id));
+  const baru = new Set();
+  rk.forEach(s=>{ if(!mset.has(s.materi_id) || !trnBisaKelola(s.staff_id) || ada.has(s.staff_id)) return;
+    if(j.tipe==='pengingat' ? (s.perlu_diulang||s.akan_jatuh_tempo) : (!s.selesai||s.perlu_diulang)) baru.add(s.staff_id); });
+  if(!baru.size){ toast('Tidak ada karyawan lain yang belum selesai materi ini'); return; }
+  await trnQ2(db.from('trn_jadwal_undangan').insert([...baru].map(sid=>({jadwal_id:id, staff_id:sid}))).select());
+  toast(baru.size+' peserta ditambahkan'); await trnJdBuka(id); trnRefreshJA();
+}); }
+async function trnJdEditForm(id){
+  const [x] = await trnQ2(db.from('trn_jadwal').select('*').eq('id',id));
+  openModal(`<div class="mhead"><h3>Ubah jadwal</h3><button onclick="closeModal()">✕</button></div>
+    <label>Tanggal</label><input type="date" id="jeTgl" value="${x.tanggal}" min="${today()}">
+    <div class="row" style="gap:8px"><div style="flex:1"><label>Jam mulai</label><input type="time" id="jeMulai" value="${trnJam(x.jam_mulai)}"></div>
+      <div style="flex:1"><label>Jam selesai</label><input type="time" id="jeSelesai" value="${trnJam(x.jam_selesai)}"></div></div>
+    <label>Lokasi</label><input id="jeLok" value="${esc(x.lokasi||'')}">
+    <label>Pemateri</label><input id="jePem" value="${esc(x.pemateri||'')}">
+    <label>Catatan</label><input id="jeCat" value="${esc(x.catatan||'')}">
+    <button class="btn btn-teal" style="margin-top:12px;width:100%" onclick="trnJdEditSimpan(${id},this)">Simpan perubahan</button>`);
+}
+function trnJdEditSimpan(id, btn){ trnBusy(btn, async()=>{
+  const tgl = $('jeTgl').value, a = $('jeMulai').value, b = $('jeSelesai').value;
+  if(!tgl || tgl < today()) throw new Error('Tanggal tidak boleh sudah lewat');
+  if(a && b && b<=a) throw new Error('Jam selesai harus setelah jam mulai');
+  await trnUbah2(db.from('trn_jadwal').update({tanggal:tgl, jam_mulai:a||null, jam_selesai:b||null, lokasi:$('jeLok').value.trim()||null, pemateri:$('jePem').value.trim()||null, catatan:$('jeCat').value.trim()||null}).eq('id',id).select());
+  toast('Jadwal diperbarui'); await trnJdBuka(id); trnRefreshJA();
+}); }
+
+/* ---- form jadwal baru ---- */
+let _trnJF = null;
+async function trnJfBuka(){
+  if(!trnBisaJadwal()){ toast('Tidak berhak membuat jadwal'); return; }
+  try{
+    const [materi, st] = await Promise.all([trnQ(db.from('trn_materi').select('id,judul,jenis,divisi,ulang_bulan,aktif').eq('aktif',true).order('jenis').order('judul')), trnRpc('trn_status')]);
+    _trnJF = {materi, st, pilihM:new Set(), pilihP:new Set(), manual:false, tgl:today(), mulai:'', selesai:'', tipe:'penuh', lok:'', pem:'', cat:'', divisi:''};
+    openModal(`<div class="mhead"><h3>Jadwal training baru</h3><button onclick="closeModal()">✕</button></div><div id="trnJf"></div>`);
+    trnJfRender();
+  }catch(e){ toast('Gagal: '+(e.message||e)); }
+}
+function trnJfSimpanInput(){
+  if(!$('jfTgl')) return; const f = _trnJF;
+  f.tgl = $('jfTgl').value; f.mulai = $('jfMulai').value; f.selesai = $('jfSelesai').value; f.tipe = $('jfTipe').value;
+  f.lok = $('jfLok').value; f.pem = $('jfPem').value; f.cat = $('jfCat').value;
+}
+function trnJfAuto(){
+  const f = _trnJF, out = new Set();
+  f.st.forEach(s=>{ if(!f.pilihM.has(s.materi_id) || !trnBisaKelola(s.staff_id)) return;
+    if(f.tipe==='pengingat' ? (s.perlu_diulang||s.akan_jatuh_tempo) : (!s.selesai||s.perlu_diulang)) out.add(s.staff_id); });
+  f.pilihP = out;
+}
+function trnJfRender(){
+  const f = _trnJF; trnJfSimpanInput();
+  const layak = f.materi.filter(m=>f.tipe==='penuh' || m.ulang_bulan);
+  [...f.pilihM].forEach(id=>{ if(!layak.some(m=>m.id===id)) f.pilihM.delete(id); });
+  if(!f.manual) trnJfAuto();
+  const alasan = {};
+  f.st.forEach(s=>{ if(!f.pilihM.has(s.materi_id)) return;
+    const perlu = f.tipe==='pengingat' ? (s.perlu_diulang||s.akan_jatuh_tempo) : (!s.selesai||s.perlu_diulang);
+    if(perlu) (alasan[s.staff_id] = alasan[s.staff_id]||[]).push(s.perlu_diulang?'perlu diulang':(s.akan_jatuh_tempo&&s.selesai?'segera jatuh tempo':'belum')+': '+s.judul); });
+  const kand = trnKandidat().filter(p=>!f.divisi || p.department===f.divisi).sort((a,b)=>a.name.localeCompare(b.name,'id'));
+  $('trnJf').innerHTML = `
+    <div class="small muted" style="margin-bottom:6px">${trnIsMgr()?'Jadwal dari Owner/Manager langsung berlaku.':'Sebagai SPV HRD, jadwal ini diajukan dan baru berlaku setelah disetujui Owner/Manager.'}</div>
+    <label>Tanggal</label><input type="date" id="jfTgl" value="${f.tgl}" min="${today()}">
+    <div class="row" style="gap:8px"><div style="flex:1"><label>Jam mulai</label><input type="time" id="jfMulai" value="${f.mulai}"></div>
+      <div style="flex:1"><label>Jam selesai</label><input type="time" id="jfSelesai" value="${f.selesai}"></div></div>
+    <label>Jenis sesi</label><select id="jfTipe" onchange="_trnJF.manual=false;trnJfRender()"><option value="penuh" ${f.tipe==='penuh'?'selected':''}>Penuh (materi lengkap)</option><option value="pengingat" ${f.tipe==='pengingat'?'selected':''}>Pengingat (hanya materi yang punya pengulangan)</option></select>
+    <label>Materi (maksimal 4) · dipilih ${f.pilihM.size}</label>
+    <div class="card" style="padding:4px 12px;max-height:180px;overflow:auto">${layak.length?layak.map(m=>`<label class="checkline" style="margin:6px 0"><input type="checkbox" ${f.pilihM.has(m.id)?'checked':''} onchange="trnJfMateri(${m.id},this)"> ${esc(m.judul)} <span class="small muted">${esc(TRN_JENIS[m.jenis]||'')}${m.divisi?' '+esc(m.divisi):''}</span></label>`).join(''):'<span class="small muted">Tidak ada materi yang cocok.</span>'}</div>
+    <label>Lokasi</label><input id="jfLok" value="${esc(f.lok)}">
+    <label>Pemateri</label><input id="jfPem" value="${esc(f.pem)}">
+    <label>Catatan (opsional)</label><input id="jfCat" value="${esc(f.cat)}">
+    <label id="jfPesLabel">Peserta diundang · ${f.pilihP.size} orang</label>
+    <div class="small muted">Terisi otomatis dari karyawan yang belum selesai materi terpilih. Centang atau hapus centang sesuai kebutuhan.</div>
+    <div class="row" style="gap:8px;margin:6px 0"><select id="jfDiv" onchange="_trnJF.divisi=this.value;trnJfRender()" style="flex:1">${trnDeptOpts(f.divisi,true)}</select>
+      <button class="btn btn-ghost btn-sm" onclick="_trnJF.manual=false;trnJfRender()">Isi ulang otomatis</button></div>
+    <div class="card" style="padding:4px 12px;max-height:230px;overflow:auto">${kand.length?kand.map(p=>`<label class="checkline" style="margin:6px 0;align-items:flex-start"><input type="checkbox" ${f.pilihP.has(p.id)?'checked':''} onchange="trnJfPeserta('${p.id}',this)">
+      <span>${esc(p.name)} <span class="small muted">${esc(p.department||'')}</span>${alasan[p.id]?`<br><span class="small" style="color:#92400E">${esc(alasan[p.id].join('; '))}</span>`:''}</span></label>`).join(''):'<span class="small muted">Tidak ada karyawan.</span>'}</div>
+    <button class="btn btn-teal" style="margin-top:14px;width:100%" onclick="trnJfSimpan(this)">${trnIsMgr()?'Simpan jadwal':'Ajukan jadwal'}</button>`;
+}
+function trnJfMateri(id, el){
+  const f = _trnJF;
+  if(el.checked){ if(f.pilihM.size>=4){ el.checked = false; toast('Maksimal 4 materi per jadwal'); return; } f.pilihM.add(id); } else f.pilihM.delete(id);
+  trnJfRender();
+}
+function trnJfPeserta(id, el){ const f = _trnJF; f.manual = true; if(el.checked) f.pilihP.add(id); else f.pilihP.delete(id); const l = $('jfPesLabel'); if(l) l.textContent = 'Peserta diundang · '+f.pilihP.size+' orang'; }
+function trnJfSimpan(btn){ trnBusy(btn, async()=>{
+  const f = _trnJF; trnJfSimpanInput();
+  if(!f.tgl || f.tgl < today()) throw new Error('Tanggal tidak boleh sudah lewat');
+  if(f.mulai && f.selesai && f.selesai<=f.mulai) throw new Error('Jam selesai harus setelah jam mulai');
+  if(f.pilihM.size<1) throw new Error('Pilih minimal satu materi');
+  if(f.pilihP.size<1) throw new Error('Pilih minimal satu peserta');
+  await trnRpc2('trn_jadwal_buat',{p_tanggal:f.tgl, p_mulai:f.mulai||null, p_selesai:f.selesai||null, p_tipe:f.tipe, p_lokasi:f.lok||null, p_pemateri:f.pem||null, p_catatan:f.cat||null, p_materi:[...f.pilihM], p_undangan:[...f.pilihP]});
+  toast(trnIsMgr()?'Jadwal dibuat dan langsung berlaku':'Jadwal diajukan, menunggu persetujuan Owner/Manager');
+  closeModal(); _trn.tab = 'jadwal'; renderTraining();
+}); }
+
+/* ===== ALOKASI ===== */
+async function trnAlokasi(){
+  const [rk, al, materi] = await Promise.all([
+    trnRpc('trn_rekap'),
+    trnQ2(db.from('trn_alokasi').select('*').in('status',['menunggu','aktif']).order('id',{ascending:false}).limit(500)),
+    trnQ(db.from('trn_materi').select('id,judul,jenis,divisi'))
+  ]);
+  const menunggu = al.filter(a=>a.status==='menunggu'), aktif = al.filter(a=>a.status==='aktif');
+  const divs = [...new Set(rk.map(x=>x.department).filter(Boolean))].sort();
+  if(_trn.divisi && !divs.includes(_trn.divisi)) _trn.divisi = '';
+  const cari = (_trn.cariAlk||'').toLowerCase();
+  const list = rk.filter(x=>(!_trn.divisi || x.department===_trn.divisi) && (!cari || x.nama.toLowerCase().includes(cari))).sort((a,b)=>a.nama.localeCompare(b.nama,'id'));
+  const deskripsi = a => `${a.tipe==='tambah'?'Tambah':'Bebaskan'} <b>${esc(trnJudulMateri(materi,a.materi_id))}</b>`;
+  let h = `<div class="small muted" style="margin-bottom:8px">Alokasi per karyawan: menambah materi (termasuk dari divisi lain) atau membebaskan dari materi wajib. ${trnIsMgr()?'Yang Anda buat langsung berlaku.':'Yang Anda ajukan baru berlaku setelah disetujui Owner/Manager.'}</div>`;
+  if(menunggu.length){
+    h += `<div class="card" style="border-left:4px solid #F59E0B"><b>Menunggu persetujuan · ${menunggu.length}</b>`+menunggu.map(a=>{
+      const boleh = trnIsMgr(), milik = a.diajukan_oleh===me.id;
+      return `<div style="padding:8px 0;border-top:1px solid var(--line)"><div>${esc(trnNama(a.staff_id))} ${trnDeptTag((profilesCache.find(p=>p.id===a.staff_id)||{}).department)} — ${deskripsi(a)}</div>
+        <div class="small muted">${a.alasan?'Alasan: '+esc(a.alasan)+' · ':''}diajukan ${esc(trnNama(a.diajukan_oleh))}, ${trnWaktu(a.diajukan_at)}</div>
+        <div class="row" style="gap:6px;margin-top:6px">${boleh?`<button class="btn btn-teal btn-sm" onclick="trnAlkPutus(${a.id},'aktif',this)">✓ Setujui</button><button class="btn btn-ghost btn-sm" style="color:#B91C1C" onclick="trnAlkPutus(${a.id},'ditolak',this)">Tolak</button>`:''}
+          ${(boleh||milik)?`<button class="btn btn-ghost btn-sm" onclick="trnAlkBatal(${a.id},null,this)">Batalkan pengajuan</button>`:''}</div></div>`;
+    }).join('')+`</div>`;
+  }
+  h += `<div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:flex-end">
+    <div><label style="margin:0">Divisi</label><select id="alkDiv" onchange="_trn.divisi=this.value;trnAlokasi()"><option value="">Semua divisi</option>${divs.map(d=>`<option value="${d}" ${_trn.divisi===d?'selected':''}>${esc((ALL_STAFF_DEPTS[d]||{}).label||d)}</option>`).join('')}</select></div>
+    <div style="flex:1;min-width:140px"><label style="margin:0">Cari nama</label><input id="alkCari" value="${esc(_trn.cariAlk||'')}" oninput="_trn.cariAlk=this.value;trnAlkCari()"></div></div><div id="alkList"></div>`;
+  $('trnBody').innerHTML = h;
+  _trn.alkData = {list, aktif};
+  trnAlkCari(true);
+}
+function trnAlkCari(awal){
+  const d = _trn.alkData; if(!d || !$('alkList')) return;
+  const cari = ($('alkCari')?$('alkCari').value:'').toLowerCase();
+  const rows = d.list.filter(x=>!cari || x.nama.toLowerCase().includes(cari));
+  $('alkList').innerHTML = rows.length ? rows.map(x=>{
+    const tambah = d.aktif.filter(a=>a.staff_id===x.staff_id && a.tipe==='tambah').length, bebas = d.aktif.filter(a=>a.staff_id===x.staff_id && a.tipe==='bebas').length;
+    return `<div class="card" style="cursor:pointer" onclick="trnAlokasiOrang('${x.staff_id}')"><div class="row" style="justify-content:space-between;gap:8px;align-items:flex-start">
+      <div><b>${esc(x.nama)}</b> ${trnDeptTag(x.department)} ${x.role==='spv'?trnTag('SPV','biru'):''}
+        <div class="small muted">${x.jml_materi} materi berlaku · selesai ${x.jml_selesai}${tambah?` · +${tambah} ditambahkan`:''}${bebas?` · ${bebas} dibebaskan`:''}</div></div>
+      ${trnTag(x.persen===null?'tanpa materi':trnPct(x.persen), trnPctWarna(x.persen===null?null:Number(x.persen)))}</div></div>`;
+  }).join('') : '<p class="muted small">Tidak ada karyawan.</p>';
+}
+async function trnAlokasiOrang(sid){
+  let st, al, materi;
+  try{
+    [st, al, materi] = await Promise.all([
+      trnRpc('trn_status',{p_staff:sid}),
+      trnQ2(db.from('trn_alokasi').select('*').eq('staff_id',sid).order('id',{ascending:false}).limit(40)),
+      trnQ(db.from('trn_materi').select('id,judul,jenis,divisi,bobot,aktif').order('judul'))
+    ]);
+  }catch(e){ toast('Gagal: '+(e.message||e)); return; }
+  const p = profilesCache.find(x=>x.id===sid) || {name:'?'};
+  const boleh = trnBisaJadwal() && trnBisaKelola(sid);
+  const berjalan = al.filter(a=>['menunggu','aktif'].includes(a.status));
+  const adaId = new Set(st.map(s=>s.materi_id)); berjalan.forEach(a=>adaId.add(a.materi_id));
+  const bisaTambah = materi.filter(m=>m.aktif && !adaId.has(m.id));
+  const rk = st.length ? { tot: st.reduce((s,x)=>s+x.bobot,0), sel: st.filter(x=>x.selesai).reduce((s,x)=>s+x.bobot,0) } : null;
+  const alAktifTambah = mid => al.find(a=>a.materi_id===mid && a.status==='aktif' && a.tipe==='tambah');
+  const sumberTag = s => s.sumber==='alokasi' ? trnTag('ditambahkan','biru') : s.sumber==='penugasan' ? trnTag('ditugaskan','kuning') : '';
+  let h = `<div class="mhead"><h3>Alokasi training</h3><button onclick="closeModal()">✕</button></div>
+    <div><b>${esc(p.name)}</b> ${trnDeptTag(p.department)}${rk?` ${trnTag(trnPct(trnRatio(rk.sel,rk.tot)), trnPctWarna(trnRatio(rk.sel,rk.tot)))}`:''}</div>
+    <div class="small muted" style="margin:4px 0 8px">${boleh?(trnIsMgr()?'Perubahan Anda langsung berlaku dan tercatat.':'Perubahan Anda diajukan dan menunggu persetujuan Owner/Manager.'):'Anda hanya dapat melihat.'}</div>
+    <b class="small">Materi yang berlaku untuk orang ini</b><div class="card" style="padding:2px 12px;margin-top:4px">`;
+  h += st.length ? st.sort((a,b)=>a.judul.localeCompare(b.judul,'id')).map(s=>{
+    const wajib = ['wajib_arcelio','wajib_divisi'].includes(s.jenis);
+    let aksi = '';
+    if(boleh && s.sumber==='otomatis' && wajib) aksi = `<button class="btn btn-ghost btn-sm" onclick="trnAlkBebas('${sid}',${s.materi_id})">Bebaskan</button>`;
+    else if(boleh && s.sumber==='alokasi' && trnIsMgr() && alAktifTambah(s.materi_id)) aksi = `<button class="btn btn-ghost btn-sm" onclick="trnAlkBatal(${alAktifTambah(s.materi_id).id},'${sid}',this)">Batalkan</button>`;
+    return `<div class="row" style="justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);align-items:center">
+      <span style="flex:1"><span style="color:${s.selesai?'#15803D':'#9CA3AF'};font-weight:800;margin-right:6px">${s.selesai?'✓':'○'}</span>${esc(s.judul)} <span class="small muted">· bobot ${s.bobot} · ${esc(TRN_JENIS[s.jenis]||'')}${s.divisi?' '+esc(s.divisi):''}</span> ${sumberTag(s)}</span>${aksi}</div>`;
+  }).join('') : '<span class="small muted">Belum ada materi yang berlaku.</span>';
+  h += `</div>`;
+  const bebas = al.filter(a=>a.tipe==='bebas' && a.status==='aktif');
+  if(bebas.length) h += `<b class="small" style="display:block;margin-top:12px">Dibebaskan dari materi (tidak dihitung)</b><div class="card" style="padding:2px 12px;margin-top:4px">`+bebas.map(a=>`<div style="padding:7px 0;border-bottom:1px solid var(--line)"><div class="row" style="justify-content:space-between;gap:8px"><span>${esc(trnJudulMateri(materi,a.materi_id))}</span>${(boleh&&trnIsMgr())?`<button class="btn btn-ghost btn-sm" onclick="trnAlkBatal(${a.id},'${sid}',this)">Cabut pembebasan</button>`:''}</div>
+    <div class="small muted">Alasan: ${esc(a.alasan||'-')} · disetujui ${esc(trnNama(a.diputuskan_oleh))}, ${trnTgl(a.diputuskan_at)}</div></div>`).join('')+`</div>`;
+  const tunggu = al.filter(a=>a.status==='menunggu');
+  if(tunggu.length) h += `<b class="small" style="display:block;margin-top:12px">Menunggu persetujuan</b>`+tunggu.map(a=>`<div class="small" style="padding:6px 0">${a.tipe==='tambah'?'Tambah':'Bebaskan'} ${esc(trnJudulMateri(materi,a.materi_id))} · ${esc(trnNama(a.diajukan_oleh))}</div>`).join('');
+  if(boleh){
+    h += `<hr style="margin:14px 0"><b class="small">Tambah materi untuk orang ini</b>
+      ${bisaTambah.length?`<div class="row" style="gap:6px;margin:6px 0"><select id="alkMat" style="flex:1">${bisaTambah.map(m=>`<option value="${m.id}">${esc(m.judul)} (${esc(TRN_JENIS[m.jenis]||'')}${m.divisi?' '+esc(m.divisi):''}, bobot ${m.bobot})</option>`).join('')}</select></div>
+        <input id="alkAlasan" placeholder="Alasan (opsional)"><button class="btn btn-teal btn-sm" style="margin-top:8px" onclick="trnAlkTambah('${sid}',this)">+ Tambahkan</button>`:'<div class="small muted">Tidak ada materi lain yang bisa ditambahkan.</div>'}`;
+  }
+  const lalu = al.filter(a=>['ditolak','dibatalkan'].includes(a.status)).slice(0,6);
+  if(lalu.length) h += `<details style="margin-top:12px"><summary class="small">Riwayat yang ditolak / dibatalkan</summary>`+lalu.map(a=>`<div class="small muted" style="padding:4px 0">${a.tipe==='tambah'?'Tambah':'Bebaskan'} ${esc(trnJudulMateri(materi,a.materi_id))} · ${a.status}${a.catatan_putus?' ('+esc(a.catatan_putus)+')':''}</div>`).join('')+`</details>`;
+  openModal(h);
+}
+function trnAlkTambah(sid, btn){ trnBusy(btn, async()=>{
+  const mid = Number($('alkMat').value); if(!mid) return;
+  await trnQ2(db.from('trn_alokasi').insert({staff_id:sid, materi_id:mid, tipe:'tambah', alasan:($('alkAlasan').value||'').trim()||null}).select());
+  toast(trnIsMgr()?'Materi ditambahkan':'Pengajuan terkirim, menunggu persetujuan Owner/Manager');
+  await trnAlokasiOrang(sid); trnRefreshJA();
+}); }
+function trnAlkBebas(sid, mid){ trnBusy(null, async()=>{
+  const a = (prompt('Alasan membebaskan dari materi ini (minimal 5 huruf):')||'').trim();
+  if(!a) return;
+  if(a.length<5) throw new Error('Alasan minimal 5 huruf');
+  await trnQ2(db.from('trn_alokasi').insert({staff_id:sid, materi_id:mid, tipe:'bebas', alasan:a}).select());
+  toast(trnIsMgr()?'Pembebasan berlaku. Materi ini tidak lagi dihitung untuknya':'Pengajuan terkirim, menunggu persetujuan Owner/Manager');
+  await trnAlokasiOrang(sid); trnRefreshJA();
+}); }
+function trnAlkBatal(id, sid, btn){ trnBusy(btn, async()=>{
+  if(!confirm('Batalkan alokasi ini?')) return;
+  await trnUbah2(db.from('trn_alokasi').update({status:'dibatalkan'}).eq('id',id).select());
+  toast('Alokasi dibatalkan');
+  if(sid) await trnAlokasiOrang(sid); else closeModal();
+  trnRefreshJA();
+}); }
+function trnAlkPutus(id, status, btn){ trnBusy(btn, async()=>{
+  let cat = null;
+  if(status==='ditolak'){ cat = prompt('Catatan penolakan (boleh dikosongkan):'); if(cat===null) return; }
+  await trnUbah2(db.from('trn_alokasi').update({status, catatan_putus:cat||null}).eq('id',id).select());
+  toast(status==='aktif'?'Alokasi disetujui dan berlaku':'Pengajuan ditolak'); trnRefreshJA();
+}); }
+
+/* ===== Dashboard: jadwal training untuk karyawan; antrean untuk Owner/Manager/SPV HRD ===== */
+async function trnDashCard(){
+  const el = $('trnDash'); if(!el || me.role==='kiosk') return;
+  try{
+    let h = '';
+    if(['spv','staff'].includes(me.role)){
+      const [jd, st, materi] = await Promise.all([
+        db.rpc('trn_jadwal_terdekat',{p_staff:me.id}), db.rpc('trn_status',{p_staff:me.id}), trnQ(db.from('trn_materi').select('id,judul'))
+      ]);
+      if(jd.error || st.error) return;
+      const byJ = {}; (jd.data||[]).forEach(r=>{ (byJ[r.jadwal_id] = byJ[r.jadwal_id]||{r, m:[]}).m.push(trnJudulMateri(materi,r.materi_id)); });
+      const list = Object.values(byJ).sort((a,b)=>a.r.tanggal.localeCompare(b.r.tanggal)).slice(0,3);
+      const dijadwalkan = new Set((jd.data||[]).map(r=>r.materi_id));
+      const tanpaJadwal = (st.data||[]).filter(s=>(!s.selesai||s.perlu_diulang) && !dijadwalkan.has(s.materi_id)).length;
+      if(list.length || tanpaJadwal){
+        h += `<div class="card" style="border-left:4px solid #0E7490;cursor:pointer" onclick="_trn.tab='saya';go('training')"><h3>🎓 Training Anda</h3>`+
+          list.map(({r,m})=>`<div class="item"><b>${esc(trnTglPanjang(r.tanggal))}${trnJamRentang(r)?' · '+trnJamRentang(r):''}</b>${r.tanggal===today()?' '+trnTag('Hari ini','biru'):''}
+            <div class="small">${m.map(esc).join(', ')}</div><div class="small muted">${r.lokasi?esc(r.lokasi)+' · ':''}${r.pemateri?'Pemateri '+esc(r.pemateri):''}</div></div>`).join('')+
+          (tanpaJadwal?`<div class="small muted" style="margin-top:6px">${tanpaJadwal} materi belum selesai dan belum ada jadwalnya.</div>`:'')+`</div>`;
+      }
+    }
+    if(trnBisaJadwal()){
+      const [a, b, c] = await Promise.all([
+        db.from('trn_jadwal').select('id',{count:'exact',head:true}).eq('status','menunggu'),
+        db.from('trn_alokasi').select('id',{count:'exact',head:true}).eq('status','menunggu'),
+        db.rpc('trn_jadwal_perlu_dicatat')
+      ]);
+      const nJ = a.error?0:(a.count||0), nA = b.error?0:(b.count||0), nC = c.error?0:(Number(c.data)||0);
+      const baris = [];
+      if(trnIsMgr() && nJ) baris.push(`<div class="item" style="cursor:pointer" onclick="_trn.tab='jadwal';go('training')">${nJ} jadwal training menunggu persetujuan</div>`);
+      if(trnIsMgr() && nA) baris.push(`<div class="item" style="cursor:pointer" onclick="_trn.tab='alokasi';go('training')">${nA} alokasi training menunggu persetujuan</div>`);
+      if(nC) baris.push(`<div class="item" style="cursor:pointer" onclick="_trn.tab='jadwal';go('training')">${nC} jadwal training perlu dicatat hasilnya</div>`);
+      if(baris.length) h += `<div class="card" style="border-left:4px solid var(--amber)"><h3>Training</h3>${baris.join('')}</div>`;
+    }
+    const sekarang = $('trnDash'); if(sekarang) sekarang.innerHTML = h;
+  }catch(e){ /* dashboard tidak boleh terganggu */ }
+}
+
+
 /* ---------- Halaman utama ---------- */
 async function renderTraining(){
   try{ const s = await trnQ(db.from('trn_settings').select('*').eq('id',1)); _trn.set = s[0] || null; }
   catch(e){ $('main').innerHTML = `<h2>Training</h2><div class="card"><p class="muted">${esc(e.message||e)}</p></div>`; return; }
   const tabs = [];
   if(['spv','staff'].includes(me.role)) tabs.push(['saya','Training saya']);
-  if(trnCanRecord()) tabs.push(['rekap','Rekap karyawan'],['sesi','Sesi']);
+  if(trnCanRecord()) tabs.push(['rekap','Rekap karyawan'],['jadwal','Jadwal'],['sesi','Sesi']);
+  if(trnBisaJadwal()) tabs.push(['alokasi','Alokasi']);
   tabs.push(['materi','Materi']);
   if(me.role==='owner') tabs.push(['pengaturan','Pengaturan']);
   if(!tabs.find(t=>t[0]===_trn.tab)) _trn.tab = tabs[0][0];
@@ -11522,13 +11933,13 @@ async function renderTraining(){
 function trnGoTab(k){ _trn.tab = k; renderTraining(); }
 async function trnRenderTab(){
   try{
-    const f = {saya:trnSaya, rekap:trnRekap, sesi:trnSesiList, materi:trnMateri, pengaturan:trnPengaturan}[_trn.tab];
+    const f = {saya:trnSaya, rekap:trnRekap, jadwal:trnJadwal, alokasi:trnAlokasi, sesi:trnSesiList, materi:trnMateri, pengaturan:trnPengaturan}[_trn.tab];
     await f();
   }catch(e){ console.error(e); const b=$('trnBody'); if(b) b.innerHTML = `<div class="card"><b>Tidak bisa memuat.</b><p class="small muted">${esc(e.message||e)}</p></div>`; }
 }
 
 /* ---------- Training saya ---------- */
-function trnBarisMateri(s, totalBobot){
+function trnBarisMateri(s, totalBobot, jd){
   const porsi = totalBobot>0 ? Math.round(100*s.bobot/totalBobot) : 0;
   const sisa = s.jatuh_tempo ? trnHariSelisih(s.jatuh_tempo, today()) : null;
   let kanan, ikon;
@@ -11537,24 +11948,33 @@ function trnBarisMateri(s, totalBobot){
   else if(s.akan_jatuh_tempo){ ikon = '✓'; kanan = trnTag(`jatuh tempo ${trnTgl(s.jatuh_tempo)}`,'kuning'); }
   else { ikon = '✓'; kanan = `<span class="small muted">${trnTgl(s.terakhir)}</span>`; }
   const warna = !s.selesai ? '#9CA3AF' : s.perlu_diulang ? '#B91C1C' : s.akan_jatuh_tempo ? '#B45309' : '#15803D';
+  const perluJadwal = !s.selesai || s.perlu_diulang || s.akan_jatuh_tempo;
+  const baris2 = !perluJadwal ? '' : jd === undefined ? '' : jd
+    ? `<div class="small" style="color:#0E7490;margin-top:2px">📅 Jadwal terdekat: <b>${trnTgl(jd.tanggal)}</b>${trnJamRentang(jd)?' · '+trnJamRentang(jd):''}${jd.lokasi?' · '+esc(jd.lokasi):''}</div>`
+    : (!s.selesai || s.perlu_diulang ? `<div class="small muted" style="margin-top:2px">📅 Belum dijadwalkan</div>` : '');
   return `<div class="row" style="justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);align-items:center">
     <span style="flex:1"><span style="color:${warna};font-weight:800;margin-right:6px">${ikon}</span>${esc(s.judul)}
-      <span class="small muted">· bobot ${s.bobot} (${porsi}%)${s.ulang_bulan?` · ulang tiap ${s.ulang_bulan} bln`:''}</span></span>${kanan}</div>`;
+      <span class="small muted">· bobot ${s.bobot} (${porsi}%)${s.ulang_bulan?` · ulang tiap ${s.ulang_bulan} bln`:''}</span>${baris2}</span>${kanan}</div>`;
 }
 async function trnSaya(){
-  const [st, rk, mine, materi] = await Promise.all([
+  const [st, rk, mine, materi, jdR, hist] = await Promise.all([
     trnRpc('trn_status',{p_staff:me.id}),
     trnRpc('trn_rekap'),
     trnQ(db.from('trn_peserta').select('sesi_id, trn_sesi(id,tanggal,tipe,batal_at, trn_sesi_materi(materi_id))').eq('staff_id',me.id).eq('status','hadir')),
-    trnQ(db.from('trn_materi').select('id,judul,jenis,bobot'))
+    trnQ(db.from('trn_materi').select('id,judul,jenis,bobot')),
+    db.rpc('trn_jadwal_terdekat',{p_staff:me.id}),                      // belum dipasang: tampil tanpa jadwal
+    db.from('trn_peserta').select('status, trn_sesi(id,tanggal,tipe,batal_at, trn_sesi_materi(materi_id))').eq('staff_id',me.id)
   ]);
+  const jdMap = {}; ((jdR && !jdR.error && jdR.data) || []).forEach(x=>{ jdMap[x.materi_id] = x; });
+  const jdSiap = !!(jdR && !jdR.error);
   const r = rk.find(x=>x.staff_id===me.id);
   const tot = r ? r.bobot_total : 0;
   const rowsBy = j => st.filter(s=>s.jenis===j).sort((a,b)=>Number(a.selesai)-Number(b.selesai) || a.judul.localeCompare(b.judul));
-  const sek = (judul, j, sel, total) => {
-    const list = rowsBy(j);
+  const sek = (judul, j, sel, total, sumberAlokasi) => {
+    const list = rowsBy(j).filter(s=>sumberAlokasi ? s.sumber==='alokasi' : s.sumber!=='alokasi');
     if(!list.length) return '';
-    return `<div class="small muted" style="margin:12px 0 2px"><b>${judul}</b> · ${sel}/${total} bobot</div><div class="card" style="padding:2px 12px">${list.map(s=>trnBarisMateri(s,tot)).join('')}</div>`;
+    const bTot = list.reduce((a,s)=>a+s.bobot,0), bSel = list.filter(s=>s.selesai).reduce((a,s)=>a+s.bobot,0);
+    return `<div class="small muted" style="margin:12px 0 2px"><b>${judul}</b> · ${bSel}/${bTot} bobot</div><div class="card" style="padding:2px 12px">${list.map(s=>trnBarisMateri(s,tot,jdSiap?(jdMap[s.materi_id]||null):undefined)).join('')}</div>`;
   };
   let h = `<div class="card"><div class="row" style="justify-content:space-between;gap:8px;align-items:flex-start">
       <div><b>${esc(me.name)}</b> ${trnDeptTag(me.department)}
@@ -11563,10 +11983,20 @@ async function trnSaya(){
     ${r && r.persen!==null ? trnBar(Number(r.persen))+`<div class="small muted">Bobot selesai ${r.bobot_selesai} dari ${r.bobot_total}</div>` : '<p class="small muted" style="margin-top:8px">Belum ada materi wajib yang berlaku untuk Anda.</p>'}
     ${r&&(r.jml_perlu_diulang||r.jml_akan_jatuh_tempo)?`<div style="margin-top:8px">${r.jml_perlu_diulang?trnTag(r.jml_perlu_diulang+' materi perlu diulang','merah')+' ':''}${r.jml_akan_jatuh_tempo?trnTag(r.jml_akan_jatuh_tempo+' akan jatuh tempo','kuning'):''}</div>`:''}
     ${r && !r.tanggal_mulai_kerja ? '<p class="small muted" style="margin-top:8px">Tanggal mulai kerja Anda belum diisi. Minta HRD mengisinya agar lama kerja tampil.</p>' : ''}</div>`;
+  if(jdSiap){
+    const byJ = {}; Object.values(jdMap).forEach(x=>{ (byJ[x.jadwal_id] = byJ[x.jadwal_id]||{x, m:[]}).m.push(materi.find(m=>m.id===x.materi_id)||{judul:'?'}); });
+    const akan = Object.values(byJ).sort((a,b)=>a.x.tanggal.localeCompare(b.x.tanggal));
+    if(akan.length) h += `<div class="card" style="border-left:4px solid #0E7490"><b>📅 Jadwal training Anda</b>`+akan.map(({x,m})=>`<div style="padding:7px 0;border-top:1px solid var(--line)"><b>${esc(trnTglPanjang(x.tanggal))}${trnJamRentang(x)?' · '+trnJamRentang(x):''}</b>${x.tanggal===today()?' '+trnTag('Hari ini','biru'):''}
+      <div class="small">${m.map(z=>esc(z.judul)).join(', ')}</div><div class="small muted">${x.lokasi?esc(x.lokasi)+' · ':''}${x.pemateri?'Pemateri '+esc(x.pemateri):''}</div></div>`).join('')+`</div>`;
+  }
   if(r){
     h += sek('Wajib Arcelio','wajib_arcelio',r.selesai_arcelio,r.bobot_arcelio);
     h += sek('Wajib divisi '+(ALL_STAFF_DEPTS[me.department]?ALL_STAFF_DEPTS[me.department].label:''),'wajib_divisi',r.selesai_divisi,r.bobot_divisi);
     h += sek('Tambahan yang ditugaskan kepada Anda','tambahan',r.selesai_tambahan,r.bobot_tambahan);
+    ['wajib_arcelio','wajib_divisi','tambahan'].forEach(j=>{ h += ''; });
+    const khusus = st.filter(s=>s.sumber==='alokasi').sort((a,b)=>Number(a.selesai)-Number(b.selesai)||a.judul.localeCompare(b.judul));
+    if(khusus.length){ const kt = khusus.reduce((a,s)=>a+s.bobot,0), ks = khusus.filter(s=>s.selesai).reduce((a,s)=>a+s.bobot,0);
+      h += `<div class="small muted" style="margin:12px 0 2px"><b>Ditambahkan khusus untuk Anda</b> · ${ks}/${kt} bobot</div><div class="card" style="padding:2px 12px">${khusus.map(s=>trnBarisMateri(s,tot,jdSiap?(jdMap[s.materi_id]||null):undefined)).join('')}</div>`; }
   }
   // Tambahan lain yang pernah diikuti (tidak ditugaskan, tidak dihitung persentase)
   const berlaku = new Set(st.map(s=>s.materi_id)), lain = new Map();
@@ -11575,6 +12005,13 @@ async function trnSaya(){
       if(m && m.jenis==='tambahan' && !berlaku.has(m.id) && (!lain.has(m.id) || lain.get(m.id)<s.tanggal)) lain.set(m.id, s.tanggal); }); });
   if(lain.size) h += `<div class="small muted" style="margin:12px 0 2px"><b>Tambahan lain yang pernah diikuti</b> (tidak dihitung persentase)</div><div class="card" style="padding:2px 12px">`+
     [...lain.entries()].map(([id,t])=>`<div class="row" style="justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--line)"><span><span style="color:#15803D;font-weight:800;margin-right:6px">✓</span>${esc(materi.find(x=>x.id===id).judul)}</span><span class="small muted">${trnTgl(t)}</span></div>`).join('')+`</div>`;
+  // Riwayat kehadiran: termasuk yang TIDAK hadir, supaya hasilnya terlihat jelas oleh karyawan
+  const rh = ((hist && !hist.error && hist.data) || []).filter(x=>x.trn_sesi && !x.trn_sesi.batal_at)
+    .sort((a,b)=>b.trn_sesi.tanggal.localeCompare(a.trn_sesi.tanggal)).slice(0,12);
+  if(rh.length) h += `<div class="small muted" style="margin:12px 0 2px"><b>Riwayat kehadiran training</b></div><div class="card" style="padding:2px 12px">`+rh.map(x=>{
+    const ms = (x.trn_sesi.trn_sesi_materi||[]).map(sm=>(materi.find(m=>m.id===sm.materi_id)||{}).judul||'?');
+    return `<div class="row" style="justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);align-items:center"><span>${esc(ms.join(', ')||'-')}<div class="small muted">${trnTgl(x.trn_sesi.tanggal)}${x.trn_sesi.tipe==='pengingat'?' · pengingat':''}</div></span>${x.status==='hadir'?trnTag('Hadir','hijau'):trnTag('Tidak hadir','merah')}</div>`;
+  }).join('')+`</div>`;
   $('trnBody').innerHTML = h;
 }
 
@@ -11626,6 +12063,7 @@ async function trnRekap(){
       ${trnTag(x.persen===null?'tanpa materi':'Total '+trnPct(x.persen), trnPctWarna(x.persen===null?null:Number(x.persen)))}</div>
       <div style="margin-top:8px">${kel('Wajib Arcelio',x.selesai_arcelio,x.bobot_arcelio)}${kel('Wajib divisi',x.selesai_divisi,x.bobot_divisi)}${kel('Tambahan yang ditugaskan',x.selesai_tambahan,x.bobot_tambahan)}</div>
       ${(x.jml_perlu_diulang||x.jml_akan_jatuh_tempo)?`<div>${x.jml_perlu_diulang?trnTag(x.jml_perlu_diulang+' perlu diulang','merah')+' ':''}${x.jml_akan_jatuh_tempo?trnTag(x.jml_akan_jatuh_tempo+' akan jatuh tempo','kuning'):''}</div>`:''}
+      ${(trnBisaJadwal() && trnBisaKelola(x.staff_id))?`<div style="margin-top:6px"><button class="btn btn-ghost btn-sm" onclick="trnAlokasiOrang('${x.staff_id}')">Atur alokasi</button></div>`:''}
       ${detail}</div>`;
   }).join('');
   h += `<p class="small muted">Persentase = bobot materi selesai dibagi bobot semua materi wajib yang berlaku untuk orang itu. Materi yang lewat jadwal pengulangan tetap dihitung selesai dan diberi tanda perlu diulang.</p>`;
@@ -14000,7 +14438,7 @@ async function renderDashboard(){
     q(db.from('quiz_winners').select('*')),
     q(db.from('quiz_multi_winners').select('*')),
     q(db.from('overtime_requests').select('*').eq('staff_id',me.id).eq('status','disetujui').is('voided_at',null).gte('requested_date', t).order('requested_date')),
-    isMgr() ? q(db.from('overtime_requests').select('*').eq('status','diajukan').order('requested_date')) : Promise.resolve([]),
+    isMgr() ? q(db.from('overtime_requests').select('*').eq('status','diajukan').is('voided_at',null).order('requested_date')) : Promise.resolve([]), // yang sudah dibatalkan (void) tidak ikut menunggu otorisasi
     isMgr() ? q(db.from('logbook_entries').select('*').eq('urgency','tinggi').is('voided_at',null).gte('entry_date',addDays(t,-14)).order('created_at',{ascending:false})) : Promise.resolve([]),
     (me.role==='spv' && me.department) ? q(db.from('logbook_entries').select('*').eq('department',me.department).neq('urgency','tinggi').is('voided_at',null).is('authorized_at',null).order('created_at',{ascending:false})) : Promise.resolve([]),
     q(db.from('task_templates').select('*').eq('staff_id',me.id).eq('active',true)),
@@ -14061,14 +14499,14 @@ async function renderDashboard(){
   const feedByQuiz = {};
   needFeedQuizzes.forEach((qz,i)=>{ feedByQuiz[qz.id] = quizFeeds[i]; });
 
-  let h = `<h2>Dashboard · ${fdate(t)}</h2><div id="evtDash"></div>`;
+  let h = `<h2>Dashboard · ${fdate(t)}</h2><div id="evtDash"></div><div id="trnDash"></div>`;
 
   // Pengumuman — tampil paling atas, untuk siapa pun yang cocok target-nya
   const myAnnouncements = allAnnouncements.filter(announcementAppliesToMe);
   if(myAnnouncements.length){
     h += `<div class="card" style="border-left:4px solid #4338CA;background:#EEF2FF">`;
     myAnnouncements.forEach(a=>{
-      h += `<div style="padding:6px 0"><b>📢 ${esc(a.message)}</b>
+      h += `<div style="padding:6px 0"><b>📢</b> <span style="white-space:pre-wrap">${annFmt(a.message)}</span>
         <div class="small muted">${esc(assignerLabel(a.created_by)||uname(a.created_by))} · ${fdt(a.created_at)}</div></div>`;
     });
     h += `</div>`;
@@ -14315,6 +14753,7 @@ async function renderDashboard(){
     h += `</div>`;
   }
   $('main').innerHTML = h;
+  trnDashCard(); // jadwal training karyawan / antrean persetujuan
   evtDashCard(); // event hari ini/besok + tugas event divisi (tidak menunda dashboard)
 }
 function addDays(d,n){ const x=new Date(d+'T00:00:00'); x.setDate(x.getDate()+n); return x.toLocaleDateString('sv-SE'); }
@@ -17200,20 +17639,54 @@ async function renderPengumuman(){
   $('main').innerHTML = h;
   loadPengumumanList();
 }
+// ---- Format teks pengumuman: pesan tetap disimpan sebagai TEKS BIASA (tanpa ubah database).
+// **tebal**   __garis bawah__   [merah]berwarna[/merah]. Teks di-escape DULU, baru penanda diganti,
+// warna hanya dari daftar di bawah, jadi tidak ada celah menyisipkan HTML/script.
+const ANN_WARNA = {merah:'#DC2626', biru:'#1D4ED8', hijau:'#15803D', oranye:'#C2410C', ungu:'#7E22CE'};
+function annFmt(msg){
+  let s = esc(msg||'');
+  s = s.replace(/\*\*([^\n]+?)\*\*/g,'<b>$1</b>');
+  s = s.replace(/__([^\n]+?)__/g,'<u>$1</u>');
+  s = s.replace(/\[(merah|biru|hijau|oranye|ungu)\]([\s\S]+?)\[\/\1\]/g,(m,k,t)=>`<span style="color:${ANN_WARNA[k]}">${t}</span>`);
+  return s;
+}
+function annWrap(buka,tutup){
+  const t = $('anMsg'); if(!t) return;
+  const a = t.selectionStart, b = t.selectionEnd, v = t.value;
+  const isi = v.slice(a,b) || 'teks';
+  t.value = v.slice(0,a)+buka+isi+tutup+v.slice(b);
+  t.focus(); t.setSelectionRange(a+buka.length, a+buka.length+isi.length);
+  annPreview();
+}
+function annPreview(){ const p = $('anPrev'), t = $('anMsg'); if(p && t) p.innerHTML = t.value.trim() ? annFmt(t.value) : '<span class="muted">Pratinjau tampil di sini</span>'; }
 async function loadPengumumanList(){
   const list = await q(db.from('announcements').select('*').eq('active',true).order('created_at',{ascending:false}));
   $('pengumumanList').innerHTML = list.length ? list.map(a=>`
     <div class="item">
       <div class="row" style="justify-content:space-between">
         <span class="badge" style="background:#E0E7FF;color:#4338CA">${ANN_TARGET_LABEL[a.target_type]}${a.target_type==='department'?': '+(DIVS[a.target_department]?.label||a.target_department):''}</span>
-        <button class="btn-sm btn-ghost" onclick="deactivateAnnouncement(${a.id})">Nonaktifkan</button></div>
-      <div class="small" style="margin-top:6px">${esc(a.message)}</div>
+        <span><button class="btn-sm btn-ghost" onclick="newPengumumanModal(${a.id})">✎ Edit</button> <button class="btn-sm btn-ghost" onclick="deactivateAnnouncement(${a.id})">Nonaktifkan</button></span></div>
+      <div class="small" style="margin-top:6px;white-space:pre-wrap">${annFmt(a.message)}</div>
       <div class="small muted">oleh ${esc(assignerLabel(a.created_by)||uname(a.created_by))} · ${fdt(a.created_at)}</div></div>`).join('')
     : '<p class="muted">Belum ada pengumuman aktif.</p>';
 }
-function newPengumumanModal(){
-  openModal(`<div class="mhead"><h3>Buat Pengumuman</h3><button onclick="closeModal()">✕</button></div>
-    <label>Pesan</label><textarea id="anMsg" rows="4" placeholder="tulis pengumuman..."></textarea>
+async function newPengumumanModal(id){
+  let a = null;
+  if(id){
+    const r = await q(db.from('announcements').select('*').eq('id',id));
+    a = r[0]; if(!a){ toast('Pengumuman tidak ditemukan'); return; }
+  }
+  const warna = Object.entries(ANN_WARNA).map(([k,v])=>`<button type="button" class="btn-sm btn-ghost" title="${k}" onmousedown="event.preventDefault()" onclick="annWrap('[${k}]','[/${k}]')" style="color:${v};font-weight:700">A</button>`).join('');
+  openModal(`<div class="mhead"><h3>${a?'Edit Pengumuman':'Buat Pengumuman'}</h3><button onclick="closeModal()">✕</button></div>
+    <label>Pesan</label>
+    <div class="row" style="gap:4px;margin-bottom:4px;flex-wrap:wrap;align-items:center">
+      <button type="button" class="btn-sm btn-ghost" title="Tebal" onmousedown="event.preventDefault()" onclick="annWrap('**','**')"><b>B</b></button>
+      <button type="button" class="btn-sm btn-ghost" title="Garis bawah" onmousedown="event.preventDefault()" onclick="annWrap('__','__')"><u>U</u></button>
+      <span class="small muted">Warna:</span>${warna}
+    </div>
+    <textarea id="anMsg" rows="5" placeholder="tulis pengumuman... (blok teks, lalu klik B / U / warna)" oninput="annPreview()"></textarea>
+    <div class="small muted" style="margin-top:6px">Pratinjau:</div>
+    <div id="anPrev" class="small" style="white-space:pre-wrap;border:1px dashed #CBD5E1;border-radius:8px;padding:8px;background:#F8FAFC;min-height:34px"></div>
     <label>Tampilkan untuk</label>
     <select id="anTarget" onchange="toggleAnnDeptWrap()">
       <option value="all">Semua Karyawan</option>
@@ -17221,7 +17694,13 @@ function newPengumumanModal(){
       <option value="department">1 Departemen Tertentu</option>
     </select>
     <div id="anDeptWrap" class="hidden"><label>Departemen</label><select id="anDept">${Object.entries(DIVS).map(([k,v])=>`<option value="${k}">${v.label}</option>`).join('')}</select></div>
-    <button class="btn btn-teal" id="btnSubmitAnn" style="margin-top:14px;width:100%" onclick="submitPengumuman()">Terbitkan</button>`);
+    <button class="btn btn-teal" id="btnSubmitAnn" style="margin-top:14px;width:100%" onclick="submitPengumuman(${a?a.id:'null'})">${a?'Simpan Perubahan':'Terbitkan'}</button>`);
+  if(a){
+    $('anMsg').value = a.message; $('anTarget').value = a.target_type;
+    if(a.target_type==='department' && a.target_department) $('anDept').value = a.target_department;
+    toggleAnnDeptWrap();
+  }
+  annPreview();
 }
 function toggleAnnDeptWrap(){ $('anDeptWrap').classList.toggle('hidden', $('anTarget').value!=='department'); }
 /* ================= DW - TENAGA HARIAN LEPAS ================= */
@@ -17363,14 +17842,24 @@ async function decideDwRequest(id, approve){
   toast(approve?'Pengajuan disetujui':'Pengajuan ditolak'); loadDwRequests();
 }
 
-async function submitPengumuman(){
+async function submitPengumuman(id){
   const message = $('anMsg').value.trim();
   if(!message){ toast('Pesan wajib diisi'); return; }
   const target_type = $('anTarget').value;
   const target_department = target_type==='department' ? $('anDept').value : null;
-  if(!lockBtn($('btnSubmitAnn'))) return;
-  await q(db.from('announcements').insert({message, target_type, target_department, created_by:me.id}).select());
-  closeModal(); toast('Pengumuman diterbitkan'); loadPengumumanList();
+  const btn = $('btnSubmitAnn'); if(!lockBtn(btn)) return;
+  try{
+    if(id){
+      // UPDATE yang ditolak aturan akses mengembalikan 0 baris tanpa error: itu harus dianggap gagal
+      const r = await q(db.from('announcements').update({message, target_type, target_department}).eq('id',id).select());
+      if(!r || !r.length) throw new Error('Tidak ada yang berubah. Kemungkinan Anda tidak berhak mengedit.');
+      toast('Pengumuman diperbarui');
+    } else {
+      await q(db.from('announcements').insert({message, target_type, target_department, created_by:me.id}).select());
+      toast('Pengumuman diterbitkan');
+    }
+    closeModal(); loadPengumumanList();
+  }catch(e){ toast('Gagal: '+(e.message||e)); if(btn){ btn.disabled=false; btn.style.opacity=''; } }
 }
 async function deactivateAnnouncement(id){
   if(!confirm('Nonaktifkan pengumuman ini? Tidak akan tampil lagi di Dashboard siapa pun.')) return;
