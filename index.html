@@ -10589,6 +10589,10 @@ const myDivs = () => isFieldWorker() && me.department ? [me.department] : Object
 
 function toast(msg){ $('toast').textContent = msg; $('toast').classList.remove('hidden');
   clearTimeout(toast._t); toast._t = setTimeout(()=>$('toast').classList.add('hidden'),2600); }
+// Toast berurutan agar pengingat login tidak saling menimpa
+function toastAntri(msg){
+  window._tq = (window._tq||Promise.resolve()).then(()=>{ toast(msg); return new Promise(r=>setTimeout(r,2900)); });
+}
 // Cegah dobel-klik/dobel-submit: panggil SETELAH validasi form lolos,
 // tepat sebelum insert ke database. Tombol terkunci 60 detik.
 function lockBtn(btn){
@@ -10676,7 +10680,9 @@ async function init(){
   try{ lastPage = localStorage.getItem('lastPage') || 'dashboard'; }catch(e){}
   go(lastPage);
   dscCekTertunda();
-  trnCekTertunda(); // kabari bila ada teguran/meeting/konfirmasi yang menunggu pengguna ini
+  trnCekTertunda();
+  evtCekTertunda(); // tugas event jatuh tempo untuk divisi/PIC
+  karCekTertunda(); // kontrak PKWT yang akan habis dan tenaga harian mendekati 21 hari (Owner/Manager/SPV HRD)
   // Cek versi aplikasi: sekali sekarang, lalu berkala tiap 2 menit, dan
   // setiap kali tab/app ini dibuka lagi (kembali dari background).
   checkAppVersion();
@@ -10702,6 +10708,7 @@ function buildNav(){
   } else if(isAccSpv()){
     grupOperasional.push(['tiket','Kerusakan']);
   }
+  if(me.role!=='kiosk') grupOperasional.unshift(['jadwalevent','Jadwal Event']); // jadwal event AA Soft + tugas divisi, untuk semua karyawan
   if(isMgr()) grupOperasional.push(['checklist','Checklist & Shift']);
   if(isMgr() || isSpvOps) grupOperasional.push(['rekap','Rekap']);
   if(isHrdOrMgr()) grupOperasional.push(['rekapind','Rekap Individu'],['kalabsen','Kalender Absensi']);
@@ -10721,6 +10728,7 @@ function buildNav(){
   if(isMgr()) grupSdm.push(['quiz','Kuis']);
   grupSdm.push(['kuishist','Riwayat Kuis']); // terbuka untuk semua role -- dulu staff sama sekali tidak punya akses menu kuis
   if(isHrdOrMgr()) grupSdm.push(['pengumuman','Pengumuman'],['hrd','HRD'],['users','Pengguna']);
+  if(isMgr() || isHrSpv()) grupSdm.push(['karyawan','Data Karyawan']); // kontrak PKWT/PKWTT, data pribadi, tenaga harian per orang
 
   window._navGroups = {Operasional:grupOperasional, Pengadaan:grupPengadaan, SDM:grupSdm}; // daftar mentah per peran (sumber kebenaran visibilitas)
   window._navTop = top;
@@ -10731,10 +10739,10 @@ function buildNav(){
   const labelOf = {}; const vis = new Set();
   [grupOperasional, grupPengadaan, grupSdm].forEach(arr=>arr.forEach(([k,l])=>{ labelOf[k]=l; vis.add(k); }));
   const NAV_TREE = [
-    ['Operasional', [['Log & Checklist',['log','checklist']], ['Aset & Perbaikan',['tiket','aset','mtc']], ['Pengadaan',['pengadaan','katalog']], ['Rekap Bulanan',['rekap']], ['Catat Treatment',['treatment']]]],
+    ['Operasional', [['Jadwal Event',['jadwalevent']], ['Log & Checklist',['log','checklist']], ['Aset & Perbaikan',['tiket','aset','mtc']], ['Pengadaan',['pengadaan','katalog']], ['Rekap Bulanan',['rekap']], ['Catat Treatment',['treatment']]]],
     ['Tim & Kehadiran', [['Jadwal Kerja',['jadwal']], ['Tenaga Harian (DW)',['dw']], ['Pengajuan',['lembur','cuti']], ['Rekap Absensi',['rekapind','kalabsen']]]],
     ['Pembinaan', [['Tugas',['tugas']], ['Meeting & Teguran',['disiplin']], ['Training',['training']], ['Kuis',['quiz','kuishist']], ['Pengumuman',['pengumuman']]]],
-    ['Admin', [['HRD',['hrd']], ['Pengguna',['users']]]]
+    ['Admin', [['HRD',['hrd']], ['Pengguna',['users']], ['Data Karyawan',['karyawan']]]]
   ];
   const used = new Set(); const tree = [];
   NAV_TREE.forEach(([gl, ents])=>{
@@ -11491,7 +11499,7 @@ async function trnCekTertunda(){
         if(n) info.push(`tanpa SPV HRD: ${n} karyawan belum lengkap Wajib Arcelio`);
       }
     }
-    if(info.length) toast('Training: '+info.join('; '));
+    if(info.length) toastAntri('Training: '+info.join('; '));
   }catch(e){ /* diam */ }
 }
 
@@ -11893,10 +11901,894 @@ function trnPengaturanSimpan(btn){ trnBusy(btn, async()=>{
   toast('Tersimpan'); trnPengaturan();
 }); }
 
+/* =====================================================================
+   MODUL DATA KARYAWAN (Opslog)
+   Kontrak PKWT/PKWTT, data pribadi (NIK, BPJS), tenaga harian per orang.
+   Aturan dan hak akses ditegakkan di database (opslog-karyawan-kontrak-dw.sql);
+   kode ini menampilkan dan mengirim. Bila database menolak, pesannya ditampilkan apa adanya.
+   ===================================================================== */
+const KAR_WARNA = {hijau:['#DCFCE7','#166534'], biru:['#DBEAFE','#1E40AF'], kuning:['#FEF3C7','#92400E'], oranye:['#FFEDD5','#9A3412'], merah:['#FEE2E2','#991B1B'], abu:['#E5E7EB','#374151']};
+const KAR_STATUS = {aktif:['Aktif','hijau'], akan_habis:['Akan habis','kuning'], habis:['Habis','merah'], belum_diisi:['Belum diisi','abu'], belum_mulai:['Belum mulai','biru'], jeda:['Jeda kontrak','merah']};
+const KAR_DW_STATUS = {hijau:['Aman','hijau'], kuning:['Perhatian','kuning'], oranye:['Hampir batas','oranye'], merah:['Batas tercapai','merah'], kritis:['KRITIS','merah'], konversi:['Berpotensi PKWTT','merah']};
+const KAR_PRIO = {habis:0, jeda:1, akan_habis:2, belum_diisi:4, belum_mulai:5, aktif:6};
+const KAR_DW_PRIO = {konversi:0, kritis:1, merah:2, oranye:3, kuning:4, hijau:5};
+let _kar = {tab:'karyawan', st:[], cari:'', fstatus:'', ftipe:'', dw:null, cariDw:'', cur:null, pribadi:null, form:null};
+
+const karBisaKontrak = () => isMgr() || isHrSpv();
+const karBisaPribadi = () => me.role==='owner' || isHrSpv();
+const karTag = (t,w) => { const c = KAR_WARNA[w]||KAR_WARNA.abu; return `<span class="badge" style="background:${c[0]};color:${c[1]}">${esc(t)}</span>`; };
+const karDeptTag = d => (d && typeof ALL_STAFF_DEPTS!=='undefined' && ALL_STAFF_DEPTS[d]) ? `<span class="dept-tag" style="background:${ALL_STAFF_DEPTS[d].color}">${esc(ALL_STAFF_DEPTS[d].label)}</span>` : '';
+const karTambahHari = (d,n) => { const x = new Date(d+'T00:00:00Z'); x.setUTCDate(x.getUTCDate()+n); return x.toISOString().slice(0,10); };
+const karSelisih = (a,b) => Math.round((new Date(a+'T00:00:00Z')-new Date(b+'T00:00:00Z'))/86400000);
+const karHariKontrak = k => (k.tipe==='pkwt' && k.berakhir) ? karSelisih(k.berakhir,k.mulai)+1 : 0;
+const karMask = v => v ? '•••• •••• •••• '+String(v).slice(-4) : '-';
+const karBar = (v,max,w) => { const c = (KAR_WARNA[w]||KAR_WARNA.abu)[1]; return `<div style="height:7px;border-radius:4px;background:#E5E7EB;overflow:hidden;margin:4px 0"><div style="height:100%;width:${Math.max(0,Math.min(100,100*v/max))}%;background:${c}"></div></div>`; };
+const karWaktu = iso => iso ? new Date(iso).toLocaleString('id-ID',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'}) : '-';
+
+function karErr(error){
+  const m = (error && error.message) || String(error);
+  if(/does not exist|schema cache|Could not find|PGRST202|42P01/i.test(m+' '+((error&&error.code)||'')))
+    return new Error('Modul Data Karyawan belum diaktifkan di database. Jalankan opslog-karyawan-kontrak-dw.sql dulu.');
+  return error;
+}
+async function karQ(promise){ const {data,error} = await promise; if(error) throw karErr(error); return data; }
+async function karRpc(fn,args){ const {data,error} = await db.rpc(fn,args||{}); if(error) throw karErr(error); return data||[]; }
+// UPDATE/DELETE yang ditolak aturan akses mengembalikan 0 baris TANPA error; itu harus dianggap gagal.
+async function karUbah(promise){ const d = await karQ(promise); if(!d || !d.length) throw new Error('Tidak ada yang berubah. Kemungkinan Anda tidak berhak, atau datanya sudah berubah. Muat ulang halaman lalu coba lagi.'); return d; }
+async function karBusy(btn, fn){
+  if(btn){ if(btn.disabled) return; btn.disabled = true; btn.style.opacity = '.55'; }
+  try{ await fn(); }
+  catch(e){ console.error(e); toast('Gagal: '+(e.message||e)); }
+  finally{ if(btn){ btn.disabled = false; btn.style.opacity = ''; } }
+}
+
+/* ---------- Pengingat login ---------- */
+async function karCekTertunda(){
+  try{
+    if(!karBisaKontrak()) return;
+    const info = [];
+    const r1 = await db.rpc('kar_kontrak_status');
+    if(!r1.error){
+      const st = r1.data||[];
+      const habis = st.filter(x=>x.status==='habis'||x.status==='jeda').length;
+      const segera = st.filter(x=>x.status==='akan_habis').length;
+      const catat = st.filter(x=>x.belum_dicatatkan).length;
+      if(habis) info.push(`${habis} kontrak PKWT sudah habis`);
+      if(segera) info.push(`${segera} kontrak PKWT akan habis`);
+      if(catat) info.push(`${catat} PKWT belum dicatatkan`);
+    }
+    const r2 = await db.rpc('dw_orang_daftar');
+    if(!r2.error){
+      const dw = r2.data||[];
+      const kritis = dw.filter(x=>x.status==='kritis'||x.status==='konversi').length;
+      const dekat = dw.filter(x=>x.status==='merah'||x.status==='oranye').length;
+      if(kritis) info.push(`${kritis} tenaga harian KRITIS (berisiko jadi PKWTT)`);
+      if(dekat) info.push(`${dekat} tenaga harian mendekati 21 hari`);
+    }
+    if(info.length) toastAntri('Data Karyawan: '+info.join('; '));
+  }catch(e){ /* diam */ }
+}
+
+/* ---------- Halaman ---------- */
+async function renderKaryawan(){
+  if(!karBisaKontrak()){ $('main').innerHTML = '<h2>Data Karyawan</h2><p class="muted">Halaman ini hanya untuk Owner, Manager, dan SPV HRD.</p>'; return; }
+  $('main').innerHTML = `<h2>Data Karyawan</h2><div class="row" id="karTabs" style="gap:6px;margin-bottom:12px;flex-wrap:wrap"></div><div id="karBody"><p class="muted">Memuat...</p></div>`;
+  try{ _kar.st = await karRpc('kar_kontrak_status'); }
+  catch(e){ $('karBody').innerHTML = `<div class="card"><b>Tidak bisa memuat.</b><p class="small muted">${esc(e.message||e)}</p></div>`; return; }
+  karTabs(); await karRenderTab();
+}
+const karPerhatian = x => ['habis','jeda','akan_habis'].includes(x.status) || x.belum_dicatatkan;
+function karTabs(){
+  const el = $('karTabs'); if(!el) return;   // halaman Data Karyawan sedang tidak dibuka
+  const n = _kar.st.filter(karPerhatian).length;
+  const tabs = [['karyawan','Karyawan'],['perhatian','Perlu tindakan'+(n?' ('+n+')':'')],['dw','Tenaga harian']];
+  el.innerHTML = tabs.map(([k,l])=>`<button class="btn btn-sm ${_kar.tab===k?'btn-teal':'btn-ghost'}" onclick="karGoTab('${k}')">${l}</button>`).join('');
+}
+function karGoTab(k){ _kar.tab = k; karTabs(); karRenderTab(); }
+async function karRenderTab(){
+  try{ await ({karyawan:karTabKaryawan, perhatian:karTabPerhatian, dw:karTabDw}[_kar.tab])(); }
+  catch(e){ console.error(e); const b=$('karBody'); if(b) b.innerHTML = `<div class="card"><b>Tidak bisa memuat.</b><p class="small muted">${esc(e.message||e)}</p></div>`; }
+}
+async function karMuat(){ _kar.st = await karRpc('kar_kontrak_status'); karTabs(); }
+
+function karTipeTeks(x){
+  if(!x.tipe) return x.status==='belum_mulai' ? 'Kontrak dimulai di masa depan' : 'Kontrak belum diisi';
+  if(x.tipe==='pkwtt') return 'PKWTT · sejak '+fdate(x.mulai);
+  let t = `PKWT ke-${x.kontrak_ke} · ${fdate(x.mulai)} s/d ${fdate(x.berakhir)}`;
+  if(x.status==='akan_habis') t += ` · ${x.sisa_hari} hari lagi`;
+  else if(x.status==='habis' || x.status==='jeda') t += ` · berakhir ${Math.abs(x.sisa_hari)} hari lalu`;
+  return t;
+}
+function karKartu(x){
+  const s = KAR_STATUS[x.status]||KAR_STATUS.belum_diisi;
+  return `<div class="card" style="cursor:pointer" onclick="karDetail('${x.staff_id}')">
+    <div class="row" style="justify-content:space-between;gap:8px;align-items:flex-start">
+      <div><b>${esc(x.nama)}</b> ${karDeptTag(x.department)} ${x.role==='spv'?karTag('SPV','biru'):x.role==='manager'?karTag('Manager','biru'):''}
+        <div class="small muted">${esc(karTipeTeks(x))}</div>
+        ${x.tipe==='pkwt' && x.sisa_pkwt_hari<365 ? `<div class="small muted">Sisa jatah PKWT ${x.sisa_pkwt_hari} hari dari 5 tahun</div>`:''}</div>
+      <div style="text-align:right">${karTag(s[0],s[1])}${x.belum_dicatatkan?'<br>'+karTag('belum dicatatkan','kuning'):''}</div></div></div>`;
+}
+function karUrut(a,b){
+  const pa = karPerhatian(a)&&a.status==='aktif' ? 3 : (KAR_PRIO[a.status]??9), pb = karPerhatian(b)&&b.status==='aktif' ? 3 : (KAR_PRIO[b.status]??9);
+  return pa-pb || (a.sisa_hari??9999)-(b.sisa_hari??9999) || a.nama.localeCompare(b.nama,'id');
+}
+function karDaftarHtml(){
+  const cari = (_kar.cari||'').trim().toLowerCase();
+  let l = _kar.st.filter(x=>!cari || x.nama.toLowerCase().includes(cari));
+  if(_kar.fstatus==='perhatian') l = l.filter(karPerhatian); else if(_kar.fstatus) l = l.filter(x=>x.status===_kar.fstatus);
+  if(_kar.ftipe==='belum') l = l.filter(x=>!x.tipe); else if(_kar.ftipe) l = l.filter(x=>x.tipe===_kar.ftipe);
+  l.sort(karUrut);
+  return `<div class="small muted" style="margin-bottom:6px">${l.length} karyawan</div>` + (l.length ? l.map(karKartu).join('') : '<p class="muted small">Tidak ada yang cocok.</p>');
+}
+function karFilterUbah(){
+  _kar.cari = $('karCari').value; _kar.fstatus = $('karFStatus').value; _kar.ftipe = $('karFTipe').value;
+  $('karDaftar').innerHTML = karDaftarHtml();
+}
+async function karTabKaryawan(){
+  const tanpa = _kar.st.filter(x=>x.status==='belum_diisi');
+  const bisaIsi = tanpa.filter(x=>x.tanggal_mulai_kerja);
+  let h = `<div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:flex-end">
+    <div style="flex:1;min-width:150px"><label style="margin:0">Cari nama</label><input id="karCari" value="${esc(_kar.cari)}" oninput="karFilterUbah()"></div>
+    <div><label style="margin:0">Status</label><select id="karFStatus" onchange="karFilterUbah()">
+      <option value="">Semua</option><option value="perhatian" ${_kar.fstatus==='perhatian'?'selected':''}>Perlu tindakan</option>
+      ${Object.entries(KAR_STATUS).map(([k,v])=>`<option value="${k}" ${_kar.fstatus===k?'selected':''}>${v[0]}</option>`).join('')}</select></div>
+    <div><label style="margin:0">Tipe</label><select id="karFTipe" onchange="karFilterUbah()">
+      <option value="">Semua</option><option value="pkwtt" ${_kar.ftipe==='pkwtt'?'selected':''}>PKWTT</option><option value="pkwt" ${_kar.ftipe==='pkwt'?'selected':''}>PKWT</option><option value="belum" ${_kar.ftipe==='belum'?'selected':''}>Belum diisi</option></select></div></div>`;
+  if(me.role==='owner' && tanpa.length){
+    h += `<div class="card" style="background:#F1F5F9"><b class="small">${tanpa.length} karyawan belum punya data kontrak</b>
+      <div class="small muted" style="margin:4px 0 8px">${bisaIsi.length} di antaranya sudah punya tanggal mulai kerja dan bisa langsung ditandai PKWTT (mulai dari tanggal itu). ${tanpa.length-bisaIsi.length?`${tanpa.length-bisaIsi.length} lainnya belum punya tanggal mulai kerja (isi di menu Pengguna).`:''}
+      Yang berstatus PKWT sebaiknya diisi satu per satu dulu.</div>
+      ${bisaIsi.length?`<button class="btn btn-ghost btn-sm" onclick="karIsiMassal(this)">Tandai ${bisaIsi.length} orang sebagai PKWTT</button>`:''}</div>`;
+  }
+  h += `<div id="karDaftar">${karDaftarHtml()}</div>`;
+  $('karBody').innerHTML = h;
+}
+async function karTabPerhatian(){
+  const l = _kar.st.filter(karPerhatian).sort(karUrut);
+  const tanpa = _kar.st.filter(x=>x.status==='belum_diisi').length;
+  $('karBody').innerHTML = (l.length ? l.map(karKartu).join('') : '<div class="card"><p class="muted small">Tidak ada kontrak yang perlu tindakan saat ini.</p></div>')
+    + (tanpa ? `<p class="small muted">${tanpa} karyawan belum punya data kontrak (lihat tab Karyawan).</p>` : '')
+    + `<p class="small muted">Kontrak "akan habis" = 60 hari terakhir tanpa kontrak lanjutan. "Belum dicatatkan" = PKWT belum diberi tanggal pencatatan ke Kemnaker setelah 3 hari kerja (hari libur nasional tidak dihitung).</p>`;
+}
+function karIsiMassal(btn){ karBusy(btn, async()=>{
+  const l = _kar.st.filter(x=>x.status==='belum_diisi' && x.tanggal_mulai_kerja);
+  if(!l.length){ toast('Tidak ada yang bisa diisi'); return; }
+  if(!confirm(`Tandai ${l.length} karyawan sebagai PKWTT, mulai dari tanggal mulai kerja masing-masing? Kontrak yang salah bisa dibatalkan satu per satu.`)) return;
+  await karQ(db.from('kontrak_karyawan').insert(l.map(x=>({staff_id:x.staff_id, tipe:'pkwtt', mulai:x.tanggal_mulai_kerja, kontrak_ke:1}))).select());
+  toast(l.length+' kontrak PKWTT dibuat'); await karMuat(); karRenderTab();
+}); }
+
+/* ---------- Detail karyawan ---------- */
+async function karDetail(id){
+  const x = _kar.st.find(s=>s.staff_id===id); if(!x) return;
+  let rw = [];
+  try{ rw = await karQ(db.from('kontrak_karyawan').select('*').eq('staff_id',id).order('mulai',{ascending:false})); }
+  catch(e){ toast(e.message||e); return; }
+  _kar.cur = {id, x, rw};
+  const s = KAR_STATUS[x.status]||KAR_STATUS.belum_diisi;
+  const lama = (typeof trnLama==='function' && x.tanggal_mulai_kerja) ? ' · lama kerja '+trnLama(x.tanggal_mulai_kerja) : '';
+  openModal(`<div class="mhead"><h3>${esc(x.nama)}</h3><button onclick="closeModal()">✕</button></div>
+    <div>${karDeptTag(x.department)} ${karTag(s[0],s[1])}</div>
+    <div class="small muted" style="margin:6px 0">Mulai kerja ${x.tanggal_mulai_kerja?fdate(x.tanggal_mulai_kerja):'belum diisi'}${esc(lama)}<br>${esc(karTipeTeks(x))}${x.tipe==='pkwt'||x.sisa_pkwt_hari<1826?`<br>Total PKWT terpakai ${x.total_pkwt_hari} hari, sisa ${x.sisa_pkwt_hari} dari 1826 hari (5 tahun)`:''}</div>
+    <div class="row" style="justify-content:space-between;margin-top:10px"><b>Riwayat kontrak</b><button class="btn btn-teal btn-sm" onclick="karKontrakForm('${id}')">+ Kontrak baru / perpanjang</button></div>
+    <div id="karRiwayat">${karRiwayatHtml(rw)}</div>
+    <hr style="margin:14px 0"><b>Data pribadi</b>
+    <div id="karPribadi">${karBisaPribadi()?'<p class="small muted">Memuat...</p>':'<p class="small muted">Data pribadi (NIK, BPJS, alamat) hanya dapat dilihat Owner dan SPV HRD.</p>'}</div>`);
+  if(karBisaPribadi()) karPribadiMuat(id);
+}
+function karRiwayatHtml(rw){
+  if(!rw.length) return '<p class="small muted">Belum ada kontrak yang dicatat.</p>';
+  return rw.map(k=>{
+    const batal = !!k.batal_at;
+    return `<div class="card" style="margin:6px 0;${batal?'opacity:.55':''}"><div class="row" style="justify-content:space-between;gap:8px;align-items:flex-start">
+      <div><b>${k.tipe==='pkwtt'?'PKWTT':'PKWT ke-'+k.kontrak_ke}</b> ${batal?karTag('dibatalkan','merah'):''}
+        <div class="small">${fdate(k.mulai)}${k.berakhir?' s/d '+fdate(k.berakhir):' · tanpa batas waktu'}${k.tipe==='pkwt'?' ('+karHariKontrak(k)+' hari)':''}</div>
+        <div class="small muted">${k.nomor_kontrak?'No. '+esc(k.nomor_kontrak)+' · ':''}${k.tipe==='pkwt'?(k.dicatatkan_tanggal?'dicatatkan '+fdate(k.dicatatkan_tanggal):'belum dicatatkan ke Kemnaker'):''}${k.masa_percobaan_bulan?' · masa percobaan '+k.masa_percobaan_bulan+' bln':''}${k.catatan?' · '+esc(k.catatan):''}</div>
+        ${batal?`<div class="small" style="color:#991B1B">Dibatalkan ${karWaktu(k.batal_at)}: ${esc(k.batal_alasan||'')}</div>`:''}</div>
+      ${batal?'':`<div class="row" style="gap:4px"><button class="btn btn-ghost btn-sm" onclick="karKontrakForm('${k.staff_id}',${k.id})">Ubah</button><button class="btn btn-ghost btn-sm" onclick="karKontrakBatal(${k.id},'${k.staff_id}')">Batalkan</button></div>`}
+    </div></div>`; }).join('');
+}
+
+/* ---------- Form kontrak ---------- */
+function karKontrakForm(staffId, kid){
+  const c = _kar.cur && _kar.cur.id===staffId ? _kar.cur : null; if(!c){ toast('Buka detail karyawan dulu'); return; }
+  const aktif = c.rw.filter(k=>!k.batal_at);
+  const k = kid ? c.rw.find(r=>r.id===kid) : null;
+  let tipe = 'pkwtt', mulai = today(), ke = aktif.filter(r=>r.tipe==='pkwt').length+1;
+  if(!k && aktif.length){
+    const last = aktif.slice().sort((a,b)=>b.mulai.localeCompare(a.mulai))[0];
+    if(last.berakhir){ mulai = karTambahHari(last.berakhir,1); tipe = 'pkwt'; }
+  }
+  const v = k || {tipe, mulai, berakhir:'', kontrak_ke:Math.min(ke,10), nomor_kontrak:'', dicatatkan_tanggal:'', masa_percobaan_bulan:'', catatan:''};
+  _kar.form = {staffId, kid:kid||null};
+  const terpakai = aktif.filter(r=>r.tipe==='pkwt' && r.id!==kid).reduce((s,r)=>s+karHariKontrak(r),0);
+  openModal(`<div class="mhead"><h3>${kid?'Ubah kontrak':'Kontrak baru / perpanjang'} · ${esc(c.x.nama)}</h3><button onclick="karDetail('${staffId}')">✕</button></div>
+    <label>Tipe</label><select id="kkTipe" onchange="karKtTipe()"><option value="pkwtt" ${v.tipe==='pkwtt'?'selected':''}>PKWTT (tetap)</option><option value="pkwt" ${v.tipe==='pkwt'?'selected':''}>PKWT (waktu tertentu)</option></select>
+    <label>Tanggal mulai</label><input type="date" id="kkMulai" value="${v.mulai||''}">
+    <div id="kkPkwt"><label>Tanggal berakhir</label><input type="date" id="kkAkhir" value="${v.berakhir||''}">
+      <label>PKWT ke-</label><input type="number" id="kkKe" min="1" max="10" step="1" inputmode="numeric" value="${v.kontrak_ke||1}">
+      <label>Tanggal dicatatkan ke Kemnaker (opsional)</label><input type="date" id="kkCatat" value="${v.dicatatkan_tanggal||''}">
+      <div class="small muted">Jatah PKWT tersisa sebelum kontrak ini: ${Math.max(0,1826-terpakai)} hari dari 1826 (5 tahun, termasuk perpanjangan).</div></div>
+    <div id="kkPkwtt"><label>Masa percobaan (bulan, 0 sampai 3, opsional)</label><input type="number" id="kkPerc" min="0" max="3" step="1" inputmode="numeric" value="${v.masa_percobaan_bulan??''}"></div>
+    <label>Nomor kontrak (opsional)</label><input id="kkNo" value="${esc(v.nomor_kontrak||'')}">
+    <label>Catatan (opsional)</label><input id="kkCat" value="${esc(v.catatan||'')}">
+    <button class="btn btn-teal" style="margin-top:14px;width:100%" onclick="karKontrakSimpan(this)">Simpan kontrak</button>`);
+  karKtTipe();
+}
+function karKtTipe(){ const t = $('kkTipe').value; $('kkPkwt').classList.toggle('hidden', t!=='pkwt'); $('kkPkwtt').classList.toggle('hidden', t!=='pkwtt'); }
+function karKontrakSimpan(btn){ karBusy(btn, async()=>{
+  const f = _kar.form, c = _kar.cur; if(!f || !c) return;
+  const tipe = $('kkTipe').value, mulai = $('kkMulai').value, akhir = $('kkAkhir').value;
+  if(!mulai){ toast('Tanggal mulai wajib diisi'); return; }
+  const p = {tipe, mulai, nomor_kontrak:$('kkNo').value.trim()||null, catatan:$('kkCat').value.trim()||null};
+  if(tipe==='pkwt'){
+    if(!akhir){ toast('PKWT wajib punya tanggal berakhir'); return; }
+    if(akhir<=mulai){ toast('Tanggal berakhir harus setelah tanggal mulai'); return; }
+    const ke = Number($('kkKe').value);
+    if(!Number.isInteger(ke) || ke<1 || ke>10){ toast('PKWT ke- harus bilangan bulat 1 sampai 10'); return; }
+    Object.assign(p,{berakhir:akhir, kontrak_ke:ke, dicatatkan_tanggal:$('kkCatat').value||null, masa_percobaan_bulan:null});
+  } else {
+    const pr = $('kkPerc').value.trim();
+    if(pr!==''){ const n = Number(pr); if(!Number.isInteger(n) || n<0 || n>3){ toast('Masa percobaan harus bilangan bulat 0 sampai 3 bulan'); return; } p.masa_percobaan_bulan = n; } else p.masa_percobaan_bulan = null;
+    Object.assign(p,{berakhir:null, kontrak_ke:1, dicatatkan_tanggal:null});
+  }
+  // pemeriksaan dini (database tetap penentu akhir)
+  const lain = c.rw.filter(k=>!k.batal_at && k.id!==f.kid);
+  const tabrak = lain.find(k=>k.mulai <= (p.berakhir||'9999-12-31') && mulai <= (k.berakhir||'9999-12-31'));
+  if(tabrak){ toast(`Periode tumpang tindih dengan kontrak ${tabrak.tipe==='pkwtt'?'PKWTT':'PKWT ke-'+tabrak.kontrak_ke} (${fdate(tabrak.mulai)}${tabrak.berakhir?' s/d '+fdate(tabrak.berakhir):' dst'})`); return; }
+  if(tipe==='pkwt'){
+    const pakai = lain.filter(k=>k.tipe==='pkwt').reduce((s,k)=>s+karHariKontrak(k),0), hari = karSelisih(akhir,mulai)+1;
+    if(pakai+hari>1826){ toast(`Total PKWT melebihi batas 5 tahun (terpakai ${pakai} hari, sisa ${Math.max(0,1826-pakai)} hari, kontrak ini ${hari} hari)`); return; }
+  }
+  if(f.kid) await karUbah(db.from('kontrak_karyawan').update(p).eq('id',f.kid).select());
+  else await karQ(db.from('kontrak_karyawan').insert({staff_id:f.staffId, ...p}).select());
+  toast('Kontrak tersimpan'); await karMuat(); if(_kar.tab!=='dw') karRenderTab(); await karDetail(f.staffId);
+}); }
+function karKontrakBatal(kid, staffId){ karBusy(null, async()=>{
+  const a = (prompt('Alasan pembatalan kontrak (minimal 5 huruf):')||'').trim();
+  if(!a) return;
+  if(a.length<5){ toast('Alasan pembatalan minimal 5 huruf'); return; }
+  await karUbah(db.from('kontrak_karyawan').update({batal_at:new Date().toISOString(), batal_alasan:a}).eq('id',kid).select());
+  toast('Kontrak dibatalkan'); await karMuat(); if(_kar.tab!=='dw') karRenderTab(); await karDetail(staffId);
+}); }
+
+/* ---------- Data pribadi (Owner dan SPV HRD) ---------- */
+async function karPribadiMuat(id){
+  const box = $('karPribadi'); if(!box) return;
+  try{ const r = await karQ(db.from('karyawan_data').select('*').eq('staff_id',id)); _kar.pribadi = {id, d:r[0]||null, tampil:false}; karPribadiRender(); }
+  catch(e){ box.innerHTML = `<p class="small muted">${esc(e.message||e)}</p>`; }
+}
+function karPribadiRender(){
+  const box = $('karPribadi'), p = _kar.pribadi; if(!box || !p) return;
+  const d = p.d, t = p.tampil;
+  const baris = (l,v) => `<div class="row" style="justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--line)"><span class="small muted">${l}</span><span class="small" style="text-align:right">${v?esc(v):'-'}</span></div>`;
+  box.innerHTML = (d ? `${baris('NIK', t?d.nik:karMask(d.nik))}${baris('BPJS Ketenagakerjaan', t?d.bpjs_tk:karMask(d.bpjs_tk))}${baris('BPJS Kesehatan', t?d.bpjs_kes:karMask(d.bpjs_kes))}
+      ${baris('No. HP', d.no_hp)}${baris('Alamat', d.alamat)}${baris('Kontak darurat', [d.kontak_darurat_nama, d.kontak_darurat_hubungan?'('+d.kontak_darurat_hubungan+')':'', d.kontak_darurat_hp].filter(Boolean).join(' '))}`
+    : '<p class="small muted">Belum diisi.</p>')
+    + `<div class="row" style="gap:6px;margin-top:8px">${d?`<button class="btn btn-ghost btn-sm" onclick="karPribadiToggle()">${t?'Sembunyikan':'Tampilkan'} NIK dan BPJS</button>`:''}<button class="btn btn-ghost btn-sm" onclick="karPribadiForm()">${d?'Ubah':'Isi data pribadi'}</button></div>
+    <p class="small muted" style="margin-top:6px">Perubahan dicatat di log (hanya nama kolom, bukan isinya).</p>`;
+}
+function karPribadiToggle(){ _kar.pribadi.tampil = !_kar.pribadi.tampil; karPribadiRender(); }
+function karPribadiForm(){
+  const p = _kar.pribadi, c = _kar.cur; if(!p || !c) return;
+  const d = p.d || {};
+  const f = (id,l,v,ex='') => `<label>${l}</label><input id="${id}" value="${esc(v||'')}" ${ex}>`;
+  openModal(`<div class="mhead"><h3>Data pribadi · ${esc(c.x.nama)}</h3><button onclick="karDetail('${c.id}')">✕</button></div>
+    ${f('kpNik','NIK (16 digit)',d.nik,'inputmode="numeric" maxlength="16"')}${f('kpTk','No. BPJS Ketenagakerjaan',d.bpjs_tk,'inputmode="numeric"')}${f('kpKes','No. BPJS Kesehatan',d.bpjs_kes,'inputmode="numeric"')}
+    ${f('kpHp','No. HP',d.no_hp,'inputmode="tel"')}${f('kpAlamat','Alamat',d.alamat)}
+    ${f('kpDn','Kontak darurat: nama',d.kontak_darurat_nama)}${f('kpDh','Kontak darurat: hubungan',d.kontak_darurat_hubungan)}${f('kpDp','Kontak darurat: no. HP',d.kontak_darurat_hp,'inputmode="tel"')}
+    <button class="btn btn-teal" style="margin-top:14px;width:100%" onclick="karPribadiSimpan(this)">Simpan</button>`);
+}
+function karPribadiSimpan(btn){ karBusy(btn, async()=>{
+  const p = _kar.pribadi, c = _kar.cur; if(!p || !c) return;
+  const v = id => $(id).value.trim()||null;
+  const r = {nik:v('kpNik'), bpjs_tk:v('kpTk'), bpjs_kes:v('kpKes'), no_hp:v('kpHp'), alamat:v('kpAlamat'),
+    kontak_darurat_nama:v('kpDn'), kontak_darurat_hubungan:v('kpDh'), kontak_darurat_hp:v('kpDp')};
+  if(r.nik && !/^[0-9]{16}$/.test(r.nik)){ toast('NIK harus 16 digit angka'); return; }
+  for(const [k,l] of [['bpjs_tk','BPJS Ketenagakerjaan'],['bpjs_kes','BPJS Kesehatan']]) if(r[k] && !/^[0-9]{8,20}$/.test(r[k])){ toast(l+' harus 8 sampai 20 digit angka'); return; }
+  for(const [k,l] of [['no_hp','No. HP'],['kontak_darurat_hp','No. HP kontak darurat']]) if(r[k] && !/^[0-9+ -]{6,20}$/.test(r[k])){ toast(l+' tidak valid'); return; }
+  if(p.d) await karUbah(db.from('karyawan_data').update(r).eq('staff_id',c.id).select());
+  else await karQ(db.from('karyawan_data').insert({staff_id:c.id, ...r}).select());
+  toast('Data pribadi tersimpan'); await karDetail(c.id);
+}); }
+
+/* ---------- Tenaga harian (tab) ---------- */
+function karDwBadge(o){ const s = KAR_DW_STATUS[o.status]||KAR_DW_STATUS.hijau; return karTag(o.hari_bulan+' hr bln ini', s[1]); }
+async function karTabDw(){
+  const [daftar, mirip, data] = await Promise.all([karRpc('dw_orang_daftar'), karRpc('dw_orang_mirip'), karQ(db.from('dw_orang_data').select('orang_id,nik,kontak_darurat_nama,kontak_darurat_hp'))]);
+  _kar.dw = {daftar, mirip, data};
+  let h = '';
+  if(mirip.length) h += `<div class="card" style="background:#FEF3C7;border-color:#FCD34D"><b class="small">Kemungkinan orang yang sama (${mirip.length})</b><div class="small muted" style="margin:2px 0 6px">Gabungkan agar hari kerjanya terhitung jadi satu. Laporan dan penugasan ikut pindah, tidak ada yang dihapus.</div>`+
+    mirip.map(m=>`<div style="padding:6px 0;border-top:1px solid #FCD34D"><div class="small">${esc(m.a_nama)} <span class="muted">${esc(m.a_hp||'tanpa HP')}</span> ↔ ${esc(m.b_nama)} <span class="muted">${esc(m.b_hp||'tanpa HP')}</span> · <i>${esc(m.alasan)}</i></div>
+      <div class="row" style="gap:6px;margin-top:4px"><button class="btn btn-ghost btn-sm" onclick="karDwGabung(${m.a_id},${m.b_id})">Gabung ke "${esc(m.a_nama)}" (${m.a_id})</button><button class="btn btn-ghost btn-sm" onclick="karDwGabung(${m.b_id},${m.a_id})">Gabung ke "${esc(m.b_nama)}" (${m.b_id})</button></div></div>`).join('')+`</div>`;
+  h += `<div style="margin-bottom:8px"><label style="margin:0">Cari nama</label><input id="karDwCari" value="${esc(_kar.cariDw)}" oninput="karDwFilter()"></div><div id="karDwList"></div>
+    <p class="small muted">Hari kerja dihitung dari tanggal unik laporan harian, lintas pengajuan dan departemen, bulan berjalan. Batas aman 20 hari; 21 hari atau lebih selama 3 bulan berturut-turut dapat mengubah status menjadi PKWTT (pembacaan PP 35/2021, konfirmasikan ke Disnaker). Hanya hari yang dilaporkan yang terhitung.</p>`;
+  $('karBody').innerHTML = h; karDwFilter();
+}
+function karDwFilter(){
+  const el = $('karDwCari'); if(el) _kar.cariDw = el.value;
+  const cari = (_kar.cariDw||'').trim().toLowerCase(), d = _kar.dw; if(!d) return;
+  const l = d.daftar.filter(o=>!cari || o.nama.toLowerCase().includes(cari)).sort((a,b)=>(KAR_DW_PRIO[a.status]??9)-(KAR_DW_PRIO[b.status]??9) || b.hari_bulan-a.hari_bulan || a.nama.localeCompare(b.nama,'id'));
+  $('karDwList').innerHTML = `<div class="small muted" style="margin-bottom:6px">${l.length} orang</div>` + (l.length ? l.map(o=>{
+    const s = KAR_DW_STATUS[o.status]||KAR_DW_STATUS.hijau;
+    return `<div class="card"><div class="row" style="justify-content:space-between;gap:8px;align-items:flex-start">
+      <div><b>${esc(o.nama)}</b> <span class="small muted">${esc(o.hp||'tanpa HP')}</span> ${o.ada_nik?'':'<span class="small muted">· NIK belum ada</span>'}
+        <div class="small muted">${o.departemen?'Departemen: '+esc(o.departemen)+' · ':''}bulan lalu ${o.hari_bulan_lalu} hr · 2 bln lalu ${o.hari_2bln} hr${o.berturut>=2?' · '+o.berturut+' bln berturut-turut ≥21':''}</div></div>
+      <div style="text-align:right">${karTag(s[0],s[1])}<div class="small" style="margin-top:2px"><b>${o.hari_bulan}</b> / 21 hari</div></div></div>
+      ${karBar(o.hari_bulan,21,s[1])}
+      ${o.terblokir?`<div class="small" style="color:#991B1B">Tidak dapat ditambahkan ke pengajuan baru: ${esc(o.alasan_blokir||'')}. Hanya Owner yang dapat mengesampingkan.</div>`:''}
+      <div class="row" style="gap:6px;margin-top:6px"><button class="btn btn-ghost btn-sm" onclick="karDwForm(${o.orang_id})">Ubah data</button></div></div>`; }).join('') : '<p class="muted small">Belum ada tenaga harian.</p>');
+}
+function karDwGabung(keep, dup){ karBusy(null, async()=>{
+  const d = _kar.dw; const a = d.daftar.find(o=>o.orang_id===keep), b = d.daftar.find(o=>o.orang_id===dup);
+  if(!confirm(`Gabungkan "${b?b.nama:dup}" ke "${a?a.nama:keep}"? Semua laporan dan penugasan dipindah. Tindakan ini tidak dapat dibatalkan.`)) return;
+  const r = await db.rpc('dw_orang_gabung',{p_keep:keep, p_dup:dup});
+  if(r.error) throw karErr(r.error);
+  toast('Digabung. '+(r.data||0)+' penugasan dipindah.'); karTabDw();
+}); }
+function karDwForm(id){
+  const o = _kar.dw.daftar.find(x=>x.orang_id===id); if(!o) return;
+  const dt = _kar.dw.data.find(x=>x.orang_id===id) || {};
+  const f = (i,l,v,ex='') => `<label>${l}</label><input id="${i}" value="${esc(v||'')}" ${ex}>`;
+  openModal(`<div class="mhead"><h3>Data tenaga harian</h3><button onclick="closeModal()">✕</button></div>
+    ${f('kdNama','Nama',o.nama)}${f('kdHp','No. HP',o.hp,'inputmode="tel"')}${f('kdNik','NIK (16 digit, opsional)',dt.nik,'inputmode="numeric" maxlength="16"')}
+    ${f('kdKn','Kontak darurat: nama',dt.kontak_darurat_nama)}${f('kdKh','Kontak darurat: no. HP',dt.kontak_darurat_hp,'inputmode="tel"')}
+    <button class="btn btn-teal" style="margin-top:14px;width:100%" onclick="karDwSimpan(this,${id})">Simpan</button>`);
+}
+function karDwSimpan(btn,id){ karBusy(btn, async()=>{
+  const v = i => $(i).value.trim()||null;
+  const nama = v('kdNama'), hp = v('kdHp'), nik = v('kdNik'), kn = v('kdKn'), kh = v('kdKh');
+  if(!nama || nama.length<2){ toast('Nama minimal 2 huruf'); return; }
+  if(nik && !/^[0-9]{16}$/.test(nik)){ toast('NIK harus 16 digit angka'); return; }
+  if(kh && !/^[0-9+ -]{6,20}$/.test(kh)){ toast('No. HP kontak darurat tidak valid'); return; }
+  await karUbah(db.from('dw_orang').update({nama, hp}).eq('id',id).select());
+  const ada = _kar.dw.data.find(x=>x.orang_id===id);
+  if(ada) await karUbah(db.from('dw_orang_data').update({nik, kontak_darurat_nama:kn, kontak_darurat_hp:kh}).eq('orang_id',id).select());
+  else if(nik||kn||kh) await karQ(db.from('dw_orang_data').insert({orang_id:id, nik, kontak_darurat_nama:kn, kontak_darurat_hp:kh}).select());
+  closeModal(); toast('Tersimpan'); karTabDw();
+}); }
+
+/* ---------- Menambah DW ke pengajuan: pilih orang yang sudah ada atau buat baru ---------- */
+let _dwPick = null;
+async function newDwWorkerModal(requestId){
+  let r;
+  try{ const [req] = await karQ(db.from('dw_requests').select('department,tanggal_dibutuhkan').eq('id',requestId)); r = req;
+       if(!r) throw new Error('Pengajuan tidak ditemukan'); }
+  catch(e){ toast(e.message||e); return; }
+  let daftar;
+  try{ const x = await db.rpc('dw_orang_daftar',{p_bulan:r.tanggal_dibutuhkan}); if(x.error) throw x.error; daftar = x.data||[]; }
+  catch(e){ return newDwWorkerModalLama(requestId); }   // modul belum diaktifkan: pakai form lama
+  let sudah = new Set();
+  try{ sudah = new Set((await karQ(db.from('dw_workers').select('orang_id').eq('dw_request_id',requestId))).map(x=>x.orang_id)); }catch(e){}
+  _dwPick = {requestId, req:r, daftar, sudah, cari:''};
+  openModal(`<div class="mhead"><h3>Tambah DW</h3><button onclick="closeModal()">✕</button></div>
+    <div class="small muted" style="margin-bottom:6px">Pilih orang yang sudah terdaftar supaya hari kerjanya terhitung satu. Hari kerja dihitung untuk bulan ${new Date(r.tanggal_dibutuhkan+'T00:00:00').toLocaleDateString('id-ID',{month:'long',year:'numeric'})}.</div>
+    <input id="dwpCari" placeholder="Cari nama DW..." oninput="dwPickFilter()">
+    <div id="dwpList" style="max-height:260px;overflow:auto;margin-top:6px"></div>
+    <hr style="margin:12px 0"><b class="small">Orang baru</b>
+    <label>Nama</label><input id="dwpNama" placeholder="nama DW">
+    <label>No. HP (disarankan, untuk mencegah data ganda)</label><input id="dwpHp" placeholder="08xx..." inputmode="tel">
+    <label>NIK (opsional, 16 digit)</label><input id="dwpNik" inputmode="numeric" maxlength="16">
+    <button class="btn btn-teal" style="margin-top:10px;width:100%" onclick="dwPickBaru(this)">Daftarkan dan tambahkan</button>`);
+  dwPickFilter();
+}
+function dwPickFilter(){
+  const p = _dwPick; if(!p) return;
+  const el = $('dwpCari'); const cari = (el?el.value:'').trim().toLowerCase();
+  const l = p.daftar.filter(o=>!cari || o.nama.toLowerCase().includes(cari)).slice(0,60);
+  $('dwpList').innerHTML = l.length ? l.map(o=>{
+    const s = KAR_DW_STATUS[o.status]||KAR_DW_STATUS.hijau, ada = p.sudah.has(o.orang_id);
+    const owner = me.role==='owner';
+    return `<div class="row" style="justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);align-items:center">
+      <span style="flex:1"><b>${esc(o.nama)}</b> <span class="small muted">${esc(o.hp||'')}</span><br>${karTag(o.hari_bulan+' hari · '+s[0], s[1])}${o.terblokir?`<div class="small" style="color:#991B1B">${esc(o.alasan_blokir||'')}</div>`:''}</span>
+      ${ada?'<span class="small muted">sudah di pengajuan ini</span>':(o.terblokir && !owner?'<span class="small" style="color:#991B1B">diblokir</span>':`<button class="btn btn-ghost btn-sm" onclick="dwPickTambah(${o.orang_id})">${o.terblokir?'Tambah (Owner)':'Tambah'}</button>`)}</div>`; }).join('') : '<p class="small muted">Tidak ada yang cocok. Daftarkan sebagai orang baru di bawah.</p>';
+}
+async function dwPickInsert(orangId, nama, hp, alasan){
+  const p = _dwPick;
+  const row = {dw_request_id:p.requestId, orang_id:orangId, name:nama, phone:hp||null, department:p.req.department, added_by:me.id};
+  if(alasan) row.override_alasan = alasan;
+  await q(db.from('dw_workers').insert(row).select());   // q() menampilkan pesan database bila ditolak (mis. batas 20 hari)
+  closeModal(); toast('DW ditambahkan'); loadDwRequests();
+}
+function dwPickTambah(orangId){ karBusy(null, async()=>{
+  const p = _dwPick; const o = p.daftar.find(x=>x.orang_id===orangId); if(!o) return;
+  let alasan = null;
+  if(o.terblokir){
+    if(me.role!=='owner'){ toast('Diblokir: '+(o.alasan_blokir||'batas hari kerja')+'. Hanya Owner yang dapat mengesampingkan.'); return; }
+    alasan = (prompt(`${o.nama} ${o.alasan_blokir||''}.\nAlasan mengesampingkan batas (minimal 5 huruf):`)||'').trim();
+    if(!alasan) return;
+    if(alasan.length<5){ toast('Alasan minimal 5 huruf'); return; }
+  }
+  await dwPickInsert(orangId, o.nama, o.hp, alasan);
+}); }
+function dwPickBaru(btn){ karBusy(btn, async()=>{
+  const nama = $('dwpNama').value.trim(), hp = $('dwpHp').value.trim(), nik = $('dwpNik').value.trim();
+  if(nama.length<2){ toast('Nama minimal 2 huruf'); return; }
+  if(nik && !/^[0-9]{16}$/.test(nik)){ toast('NIK harus 16 digit angka'); return; }
+  const r = await karRpc('dw_orang_buat',{p_nama:nama, p_hp:hp||null, p_nik:nik||null});
+  const hasil = r[0]; if(!hasil){ toast('Gagal mendaftarkan'); return; }
+  if(hasil.sudah_ada) toast('Sudah terdaftar, dipakai data yang ada');
+  const p = _dwPick;
+  if(p.sudah.has(hasil.orang_id)){ toast('Orang ini sudah ada di pengajuan ini'); return; }
+  const lama = p.daftar.find(x=>x.orang_id===hasil.orang_id);
+  if(lama && lama.terblokir){ toast('Orang ini diblokir: '+(lama.alasan_blokir||'batas hari kerja')+(me.role==='owner'?'. Pilih dari daftar untuk mengesampingkan.':'. Hanya Owner yang dapat mengesampingkan.')); return; }
+  await dwPickInsert(hasil.orang_id, lama?lama.nama:nama, lama?lama.hp:hp, null);
+}); }
+
+/* =====================================================================
+   MODUL JADWAL EVENT & TUGAS EVENT (Opslog)
+   Jadwal event dibaca dari AA Soft (hanya data operasional, tanpa uang) lewat
+   event_untuk_opslog. Tugas divisi disimpan di Opslog (tabel event_tugas).
+   Aturan ditegakkan di database (opslog-event-tugas.sql); kode ini
+   menampilkan dan mengirim. Bila database menolak, pesannya ditampilkan apa adanya.
+   ===================================================================== */
+const EVT_JENIS = {gathering:'Gathering', outing_sekolah:'Outing Sekolah', ulang_tahun:'Ulang Tahun', privat:'Privat', lainnya:'Lainnya'};
+const EVT_TJENIS = {dekorasi:'Dekorasi', fnb:'Makanan & Minuman', penerimaan:'Penerimaan Tamu', lainnya:'Lainnya'};
+const EVT_STD = {dekorasi:['POL','HKD'], fnb:['FNB'], penerimaan:['FDD']};
+const EVT_DEPTS = ['POL','FNB','HKD','FDD','MKT','SEC','ENG','ACC','GAD','HRD'];
+const EVT_STATUS = {terkonfirmasi:['Terkonfirmasi','#DCFCE7','#166534'], belum_konfirmasi:['Belum konfirmasi','#FEF3C7','#92400E'], batal:['Batal','#FEE2E2','#991B1B']};
+const EVT_AKSI = {dibuat:'Tugas dibuat', diubah:'Isi diubah', pic:'PIC ditunjuk', jadwal:'Jadwal event diperbarui', selesai:'Selesai + laporan', batal:'Dibatalkan', koreksi:'Laporan dikoreksi'};
+let _evt = {tab:'jadwal', preset:'14', dari:'', sampai:'', cari:'', fjenis:'', batal:false, rows:[], tugas:[], tugasOk:true, ftstatus:'belum', form:null, err:null};
+
+const evtBisaBuat = () => isMgr() || (me.role==='spv' && ['FDD','MKT'].includes(me.department));
+const evtBisaKontak = () => isMgr() || me.role==='spv' || me.department==='FDD';
+const evtTambahHari = (d,n) => { const x = new Date(d+'T00:00:00Z'); x.setUTCDate(x.getUTCDate()+n); return x.toISOString().slice(0,10); };
+const evtSelisih = (a,b) => Math.round((new Date(a+'T00:00:00Z')-new Date(b+'T00:00:00Z'))/86400000);
+const evtJam5 = v => v ? String(v).slice(0,5) : '';
+const evtDeptTag = d => (d && ALL_STAFF_DEPTS[d]) ? `<span class="dept-tag" style="background:${ALL_STAFF_DEPTS[d].color}">${esc(ALL_STAFF_DEPTS[d].label)}</span>` : esc(d||'-');
+const evtDeptNama = d => (d && ALL_STAFF_DEPTS[d]) ? ALL_STAFF_DEPTS[d].label : (d||'-');
+const evtTag = (t,bg,fg) => `<span class="badge" style="background:${bg};color:${fg}">${esc(t)}</span>`;
+const evtWaktu = iso => iso ? new Date(iso).toLocaleString('id-ID',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'}) : '-';
+const evtHariLong = d => new Date(d+'T00:00:00').toLocaleDateString('id-ID',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
+
+function evtErr(error){
+  const m = (error && error.message) || String(error);
+  const code = (error && error.code) || '';
+  if(/event_untuk_opslog|event_kontak_untuk_opslog/.test(m) && /Could not find|schema cache|does not exist|PGRST202|42883/i.test(m+' '+code))
+    return new Error('Data event belum dibuka di AA Soft. Jalankan aasoft-event-untuk-opslog.sql di project AA Soft.');
+  if(/event_tugas|task_riwayat/.test(m) && /does not exist|schema cache|Could not find|42P01|PGRST205/i.test(m+' '+code))
+    return new Error('Tugas event belum diaktifkan di database Opslog. Jalankan opslog-event-tugas.sql dulu.');
+  if(/event_tugas_standar_uniq/.test(m)) return new Error('Tugas dengan jenis itu untuk event ini sudah ada (kecuali yang sudah dibatalkan).');
+  return error;
+}
+async function evtQ(promise){ const {data,error} = await promise; if(error) throw evtErr(error); return data; }
+// UPDATE yang ditolak aturan akses mengembalikan 0 baris TANPA error; itu harus dianggap gagal.
+async function evtUbah(promise){ const d = await evtQ(promise); if(!d || !d.length) throw new Error('Tidak ada yang berubah. Kemungkinan Anda tidak berhak, atau datanya sudah berubah. Muat ulang halaman.'); return d; }
+async function evtBusy(btn, fn){
+  if(btn){ if(btn.disabled) return; btn.disabled = true; btn.style.opacity = '.55'; }
+  try{ await fn(); }
+  catch(e){ console.error(e); toast('Gagal: '+(e.message||e)); }
+  finally{ if(btn){ btn.disabled = false; btn.style.opacity = ''; } }
+}
+async function evtAaEvents(dari, sampai){
+  const aa = await aaClient();
+  const {data,error} = await aa.rpc('event_untuk_opslog', {p_secret:_aaSecret, p_dari:dari, p_sampai:sampai});
+  if(error) throw evtErr(error);
+  return data||[];
+}
+function evtRentang(){
+  const t = today(), p = _evt.preset;
+  if(p==='hari') return [t,t];
+  if(p==='14') return [t, evtTambahHari(t,13)];
+  if(p==='bulan'){ const a = t.slice(0,7)+'-01'; const e = new Date(Number(t.slice(0,4)), Number(t.slice(5,7)), 0); return [a, e.toLocaleDateString('sv-SE')]; }
+  if(p==='depan'){ const y = Number(t.slice(0,4)), m = Number(t.slice(5,7)); return [new Date(y,m,1).toLocaleDateString('sv-SE'), new Date(y,m+1,0).toLocaleDateString('sv-SE')]; }
+  return [_evt.dari||t, _evt.sampai||evtTambahHari(t,13)];
+}
+// Perbedaan antara salinan jadwal di tugas dan data terbaru AA Soft
+function evtBeda(t, e){
+  if(!e) return [];
+  const d = [];
+  if(e.tanggal !== t.event_tanggal) d.push(`Tanggal: ${fdate(t.event_tanggal)} → ${fdate(e.tanggal)}`);
+  if(evtJam5(e.jam) !== evtJam5(t.event_jam)) d.push(`Jam: ${evtJam5(t.event_jam)||'-'} → ${evtJam5(e.jam)||'-'}`);
+  if((e.lokasi||'') !== (t.event_lokasi||'')) d.push(`Lokasi: ${t.event_lokasi||'-'} → ${e.lokasi||'-'}`);
+  if((e.institusi||'') !== (t.event_judul||'')) d.push(`Nama: ${t.event_judul||'-'} → ${e.institusi||'-'}`);
+  return d;
+}
+function evtRingkas(e){
+  const L = [`Acara: ${e.institusi} (${EVT_JENIS[e.jenis]||e.jenis})`, `Tanggal/jam: ${fdate(e.tanggal)}${evtJam5(e.jam)?' · '+evtJam5(e.jam)+' WIB':''}`];
+  if(e.lokasi) L.push('Lokasi: '+e.lokasi);
+  if(e.peserta) L.push('Peserta: '+e.peserta+' orang');
+  const r = (e.rincian||[]).filter(x=>x&&x.label).map(x=>`${x.label} ×${x.qty}`);
+  if(r.length) L.push('Rincian: '+r.join('; '));
+  if(e.catatan) L.push('Catatan: '+e.catatan);
+  return L.join('\n');
+}
+
+/* ---------- Halaman Jadwal Event ---------- */
+async function renderJadwalEvent(){
+  $('main').innerHTML = `<h2>Jadwal Event</h2>
+    <div class="row" id="evtTabs" style="gap:6px;margin-bottom:10px;flex-wrap:wrap"></div>
+    <div id="evtBody"><p class="muted">Memuat...</p></div>`;
+  await evtMuat();
+}
+async function evtMuat(){
+  const [dari,sampai] = evtRentang();
+  if(sampai < dari){ $('evtBody').innerHTML = '<div class="card"><b>Tanggal "sampai" harus sama atau setelah "dari".</b></div>'; evtTabs(); return; }
+  if(evtSelisih(sampai,dari) > 400){ $('evtBody').innerHTML = '<div class="card"><b>Rentang maksimal 400 hari.</b></div>'; evtTabs(); return; }
+  _evt.err = null; _evt.tugasOk = true;
+  try{ _evt.rows = await evtAaEvents(dari,sampai); }
+  catch(e){ _evt.rows = []; _evt.err = e.message||String(e); }
+  try{ _evt.tugas = await evtQ(db.from('event_tugas').select('*').gte('event_tanggal',dari).lte('event_tanggal',sampai).order('tanggal_kerja')); }
+  catch(e){ _evt.tugas = []; _evt.tugasOk = false; _evt.errTugas = e.message||String(e); }
+  evtTabs(); evtRenderTab();
+}
+function evtTabs(){
+  const el = $('evtTabs'); if(!el) return;
+  const n = _evt.tugas.filter(t=>t.status==='belum').length;
+  const b = (k,l)=>`<button class="btn ${_evt.tab===k?'btn-teal':'btn-ghost'} btn-sm" onclick="_evt.tab='${k}';evtTabs();evtRenderTab()">${l}</button>`;
+  el.innerHTML = b('jadwal','Jadwal')+b('tugas','Tugas Event'+(n?` (${n})`:''));
+}
+function evtRenderTab(){ if(!$('evtBody')) return; if(_evt.tab==='tugas') evtRenderTugas(); else evtRenderJadwal(); }
+function evtFilterBar(){
+  const [dari,sampai] = evtRentang();
+  const opt = (v,l)=>`<option value="${v}"${_evt.preset===v?' selected':''}>${l}</option>`;
+  return `<div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:flex-end">
+    <div><label class="small muted">Periode</label><select id="evPreset" onchange="_evt.preset=this.value;evtMuat()">${opt('hari','Hari ini')}${opt('14','14 hari ke depan')}${opt('bulan','Bulan ini')}${opt('depan','Bulan depan')}${opt('pilih','Pilih tanggal')}</select></div>
+    ${_evt.preset==='pilih'?`<div><label class="small muted">Dari</label><input type="date" id="evDari" value="${dari}"></div>
+      <div><label class="small muted">Sampai</label><input type="date" id="evSampai" value="${sampai}"></div>
+      <button class="btn btn-ghost btn-sm" onclick="_evt.dari=$('evDari').value;_evt.sampai=$('evSampai').value;evtMuat()">Tampilkan</button>`:''}
+    <div><label class="small muted">Jenis acara</label><select id="evJenis" onchange="_evt.fjenis=this.value;evtRenderJadwal()"><option value="">Semua</option>${Object.entries(EVT_JENIS).map(([k,v])=>`<option value="${k}"${_evt.fjenis===k?' selected':''}>${v}</option>`).join('')}</select></div>
+    <div><label class="small muted">Cari</label><input id="evCari" value="${esc(_evt.cari)}" placeholder="institusi / kode" oninput="_evt.cari=this.value;evtRenderJadwal(true)"></div>
+    <label class="checkline" style="margin:0 0 6px"><input type="checkbox" id="evBatal" ${_evt.batal?'checked':''} onchange="_evt.batal=this.checked;evtRenderJadwal()"> tampilkan yang batal</label>
+  </div>`;
+}
+function evtRenderJadwal(jagaFokus){
+  const body = $('evtBody'); if(!body) return;
+  const bar = evtFilterBar();
+  if(_evt.err){ body.innerHTML = bar+`<div class="card"><b>Tidak bisa memuat jadwal.</b><p class="small muted">${esc(_evt.err)}</p></div>`; return; }
+  const cari = _evt.cari.trim().toLowerCase();
+  let rows = _evt.rows.filter(e=> (_evt.batal || e.status_jadwal!=='batal') && (!_evt.fjenis || e.jenis===_evt.fjenis)
+    && (!cari || (e.institusi||'').toLowerCase().includes(cari) || (e.kode||'').toLowerCase().includes(cari)));
+  rows = rows.slice().sort((x,y)=> (x.tanggal||'').localeCompare(y.tanggal||'') || (evtJam5(x.jam)||'99').localeCompare(evtJam5(y.jam)||'99'));
+  let h = bar;
+  if(!_evt.tugasOk) h += `<div class="card" style="border-left:4px solid var(--amber)"><b>Tugas event belum aktif.</b> <span class="small muted">${esc(_evt.errTugas||'')}</span></div>`;
+  if(!rows.length) h += '<p class="muted">Tidak ada event pada periode ini.</p>';
+  let tgl = null;
+  rows.forEach(e=>{
+    if(e.tanggal !== tgl){ tgl = e.tanggal; h += `<h3 style="margin:16px 0 6px">${esc(evtHariLong(tgl))}${tgl===today()?' <span class="badge" style="background:#DBEAFE;color:#1E40AF">Hari ini</span>':''}</h3>`; }
+    h += evtKartu(e);
+  });
+  body.innerHTML = h;
+  if(jagaFokus){ const c = $('evCari'); if(c){ c.focus(); c.setSelectionRange(c.value.length,c.value.length); } }
+}
+function evtKartu(e){
+  const st = EVT_STATUS[e.status_jadwal] || EVT_STATUS.belum_konfirmasi;
+  const tg = _evt.tugas.filter(t=>t.aa_event_id===e.id && t.status!=='batal');
+  const sel = tg.filter(t=>t.status==='selesai').length;
+  const chips = tg.map(t=>{
+    const beda = t.status==='belum' && (evtBeda(t,e).length || e.status_jadwal==='batal');
+    const [bg,fg] = t.status==='selesai' ? ['#DCFCE7','#166534'] : (beda ? ['#FEE2E2','#991B1B'] : ['#FEF3C7','#92400E']);
+    return `<span class="badge" style="background:${bg};color:${fg};cursor:pointer" onclick="event.stopPropagation();evtTugasDetail(${t.id})">${esc(evtDeptNama(t.department))} ${t.status==='selesai'?'✓':(beda?'⚠':'•')}</span>`;
+  }).join(' ');
+  const jam = evtJam5(e.jam) || (e.waktu_ket||'');
+  return `<div class="item" style="cursor:pointer${e.status_jadwal==='batal'?';opacity:.6':''}" onclick="evtDetail('${esc(e.id)}')">
+    <div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <div><b${e.status_jadwal==='batal'?' style="text-decoration:line-through"':''}>${esc(e.institusi)}</b> <span class="small muted">${esc(e.kode)}</span></div>
+      <div>${evtTag(st[0],st[1],st[2])} ${evtTag(EVT_JENIS[e.jenis]||e.jenis,'#E5E7EB','#374151')}</div></div>
+    <div class="small">${jam?'🕘 '+esc(jam)+' · ':''}${e.lokasi?'📍 '+esc(e.lokasi)+' · ':''}👥 ${e.peserta||0} orang${e.paket?' · '+esc(e.paket):''}</div>
+    ${(e.rincian||[]).length?`<div class="small muted">${(e.rincian||[]).filter(x=>x&&x.label).map(x=>esc(x.label)+' ×'+esc(x.qty)).join(' · ')}</div>`:''}
+    ${e.catatan?`<div class="small muted">📝 ${esc(e.catatan)}</div>`:''}
+    <div class="small" style="margin-top:4px">${tg.length?`Tugas ${sel}/${tg.length} selesai · ${chips}`:'<span class="muted">Belum ada tugas divisi</span>'}</div></div>`;
+}
+
+/* ---------- Detail event ---------- */
+async function evtDetail(id){
+  const e = _evt.rows.find(x=>x.id===id); if(!e) return;
+  const st = EVT_STATUS[e.status_jadwal] || EVT_STATUS.belum_konfirmasi;
+  const tg = _evt.tugas.filter(t=>t.aa_event_id===e.id);
+  let h = `<div class="mhead"><h3>${esc(e.institusi)}</h3><button onclick="closeModal()">✕</button></div>
+    <p>${evtTag(st[0],st[1],st[2])} ${evtTag(EVT_JENIS[e.jenis]||e.jenis,'#E5E7EB','#374151')} <span class="small muted">${esc(e.kode)}</span></p>
+    <p class="small"><b>Tanggal:</b> ${esc(evtHariLong(e.tanggal))}${evtJam5(e.jam)?' · '+esc(evtJam5(e.jam))+' WIB':''}${e.waktu_ket?' ('+esc(e.waktu_ket)+')':''}<br>
+    ${e.lokasi?'<b>Lokasi:</b> '+esc(e.lokasi)+'<br>':''}<b>Peserta:</b> ${e.peserta||0} orang${e.paket?'<br><b>Paket:</b> '+esc(e.paket):''}</p>
+    ${(e.rincian||[]).length?`<p class="small"><b>Rincian:</b><br>${(e.rincian||[]).filter(x=>x&&x.label).map(x=>'• '+esc(x.label)+' ×'+esc(x.qty)).join('<br>')}</p>`:''}
+    ${e.catatan?`<p class="small"><b>Catatan:</b> ${esc(e.catatan)}</p>`:''}`;
+  if(evtBisaKontak()) h += `<p class="small" id="evKontak"><button class="btn btn-ghost btn-sm" onclick="evtKontak('${esc(e.id)}')">📞 Tampilkan kontak PIC tamu</button></p>`;
+  h += `<h3 style="margin-top:14px">Tugas Divisi</h3>`;
+  if(!_evt.tugasOk) h += `<p class="small muted">${esc(_evt.errTugas||'Tugas event belum aktif.')}</p>`;
+  else if(!tg.length) h += `<p class="small muted">Belum ada tugas untuk event ini.</p>`;
+  else h += tg.map(evtBarisTugas).join('');
+  if(evtBisaBuat() && _evt.tugasOk){
+    if(e.status_jadwal==='batal') h += `<p class="small muted" style="margin-top:8px">Event dibatalkan di AA Soft, tugas baru tidak bisa dibuat.</p>`;
+    else if(e.status_jadwal==='belum_konfirmasi') h += `<p class="small muted" style="margin-top:8px">Tugas bisa dibuat setelah event terkonfirmasi (DP diterima di AA Soft).</p>`;
+    else if(e.tanggal < today()) h += `<p class="small muted" style="margin-top:8px">Event sudah lewat, tugas baru tidak bisa dibuat.</p>`;
+    else h += `<button class="btn btn-teal" style="margin-top:10px;width:100%" onclick="evtFormBuat('${esc(e.id)}')">+ Buat Tugas Divisi</button>`;
+  }
+  openModal(h);
+}
+function evtBarisTugas(t){
+  const [bg,fg,lb] = t.status==='selesai' ? ['#DCFCE7','#166534','✓ Selesai'] : (t.status==='batal' ? ['#E5E7EB','#374151','Batal'] : ['#FEF3C7','#92400E','Belum']);
+  return `<div class="item" style="cursor:pointer" onclick="evtTugasDetail(${t.id})">
+    <div class="row" style="justify-content:space-between;gap:6px"><div>${evtDeptTag(t.department)} <b>${esc(t.judul)}</b></div>${evtTag(lb,bg,fg)}</div>
+    <div class="small muted">${esc(EVT_TJENIS[t.jenis]||t.jenis)} · kerja ${fdate(t.tanggal_kerja)} · ${t.pic_id?'PIC: '+esc(uname(t.pic_id)):'belum ada PIC'}</div></div>`;
+}
+async function evtKontak(id){
+  const el = $('evKontak'); if(!el) return;
+  try{
+    const aa = await aaClient();
+    const {data,error} = await aa.rpc('event_kontak_untuk_opslog', {p_secret:_aaSecret, p_event:id});
+    if(error) throw evtErr(error);
+    const k = (data||[])[0];
+    const hp = k && k.pic_hp ? String(k.pic_hp) : '';
+    el.innerHTML = k ? `<b>PIC tamu:</b> ${esc(k.pic_nama||'-')}${hp?` · <a href="tel:${esc(hp.replace(/[^0-9+]/g,''))}">${esc(hp)}</a>`:''}` : '<span class="muted">Kontak tidak ditemukan.</span>';
+  }catch(e){ toast('Gagal: '+(e.message||e)); }
+}
+
+/* ---------- Buat tugas divisi ---------- */
+function evtFormBuat(id){
+  const e = _evt.rows.find(x=>x.id===id); if(!e) return;
+  if(e.status_jadwal!=='terkonfirmasi' || e.tanggal < today()){ toast('Event ini belum/tidak bisa dibuatkan tugas'); return; }
+  _evt.form = {id, n:0};
+  const ada = jenis => _evt.tugas.filter(t=>t.aa_event_id===e.id && t.jenis===jenis && t.status!=='batal');
+  const ring = evtRingkas(e);
+  const baris = (jenis, label, depts) => {
+    const sudah = ada(jenis)[0];
+    if(sudah) return `<div class="item"><b>${label}</b><div class="small muted">✓ Sudah dibuat ke ${esc(evtDeptNama(sudah.department))}</div></div>`;
+    return `<div class="item"><label class="checkline"><input type="checkbox" id="evf-${jenis}" onchange="evtFormToggle('${jenis}')"> <b>${label}</b></label>
+      <div id="evfb-${jenis}" class="hidden">
+        <label>Divisi</label>${depts.length>1
+          ? `<select id="evfd-${jenis}"><option value="">— pilih divisi —</option>${depts.map(d=>`<option value="${d}">${esc(evtDeptNama(d))}</option>`).join('')}</select>`
+          : `<input id="evfd-${jenis}" value="${depts[0]}" type="hidden"><div class="small">${esc(evtDeptNama(depts[0]))}</div>`}
+        <label>Judul tugas</label><input id="evfj-${jenis}" value="${esc(label+' — '+e.institusi)}">
+        <label>Detail</label><textarea id="evfx-${jenis}" rows="4">${esc(ring)}</textarea>
+        <label>Tanggal kerja</label><input type="date" id="evft-${jenis}" value="${e.tanggal}" min="${today()}" max="${e.tanggal}">
+      </div></div>`;
+  };
+  openModal(`<div class="mhead"><h3>Buat Tugas — ${esc(e.institusi)}</h3><button onclick="closeModal()">✕</button></div>
+    <p class="small muted">${esc(fdate(e.tanggal))}${evtJam5(e.jam)?' · '+esc(evtJam5(e.jam)):''} · centang yang dibutuhkan. Dekorasi harus dipilih ke Pool atau House Keeping.</p>
+    ${baris('dekorasi','Dekorasi',EVT_STD.dekorasi)}${baris('fnb','Makanan & Minuman',EVT_STD.fnb)}${baris('penerimaan','Penerimaan Tamu',EVT_STD.penerimaan)}
+    <div id="evfLain"></div>
+    <button class="btn btn-ghost btn-sm" onclick="evtFormLain()">+ Tugas lain ke divisi lain</button>
+    <button class="btn btn-teal" id="evfSimpan" style="margin-top:14px;width:100%" onclick="evtFormSimpan(this)">Buat Tugas</button>`);
+}
+function evtFormToggle(j){ $('evfb-'+j).classList.toggle('hidden', !$('evf-'+j).checked); }
+function evtFormLain(){
+  const e = _evt.rows.find(x=>x.id===_evt.form.id); const i = ++_evt.form.n;
+  const div = document.createElement('div'); div.className = 'item'; div.id = 'evl-'+i;
+  div.innerHTML = `<div class="row" style="justify-content:space-between"><b>Tugas lain</b><button class="btn btn-ghost btn-sm" onclick="$('evl-${i}').remove()">Hapus</button></div>
+    <label>Divisi</label><select id="evld-${i}"><option value="">— pilih divisi —</option>${EVT_DEPTS.map(d=>`<option value="${d}">${esc(evtDeptNama(d))}</option>`).join('')}</select>
+    <label>Judul tugas</label><input id="evlj-${i}" placeholder="mis. Atur parkir bus">
+    <label>Detail</label><textarea id="evlx-${i}" rows="3">${esc(evtRingkas(e))}</textarea>
+    <label>Tanggal kerja</label><input type="date" id="evlt-${i}" value="${e.tanggal}" min="${today()}" max="${e.tanggal}">`;
+  $('evfLain').appendChild(div);
+}
+async function evtFormSimpan(btn){
+  await evtBusy(btn, async ()=>{
+    const e = _evt.rows.find(x=>x.id===_evt.form.id);
+    const rows = [];
+    const tambah = (jenis, dept, judul, detail, tgl, label) => {
+      judul = (judul||'').trim();
+      if(!dept) throw new Error(label+': pilih divisi');
+      if(judul.length < 3) throw new Error(label+': judul minimal 3 huruf');
+      if(!tgl || tgl < today() || tgl > e.tanggal) throw new Error(label+': tanggal kerja harus antara hari ini dan hari H acara');
+      rows.push({aa_event_id:e.id, event_kode:e.kode, event_judul:e.institusi, event_tanggal:e.tanggal, event_jam:evtJam5(e.jam)||null, event_lokasi:e.lokasi||null,
+        department:dept, jenis, judul, detail:(detail||'').trim()||null, tanggal_kerja:tgl});
+    };
+    ['dekorasi','fnb','penerimaan'].forEach(j=>{
+      const c = $('evf-'+j);
+      if(c && c.checked) tambah(j, $('evfd-'+j).value, $('evfj-'+j).value, $('evfx-'+j).value, $('evft-'+j).value, EVT_TJENIS[j]);
+    });
+    for(let i=1;i<=_evt.form.n;i++){
+      if(!$('evl-'+i)) continue;
+      tambah('lainnya', $('evld-'+i).value, $('evlj-'+i).value, $('evlx-'+i).value, $('evlt-'+i).value, 'Tugas lain '+i);
+    }
+    if(!rows.length) throw new Error('Centang minimal satu tugas');
+    await evtQ(db.from('event_tugas').insert(rows).select());
+    toast(rows.length+' tugas dibuat dan diserahkan ke divisi');
+    closeModal(); await evtSegarkan();
+  });
+}
+async function evtSegarkan(){
+  if(page==='jadwalevent') await evtMuat();
+  else if(page==='dashboard') renderDashboard();
+  else if(page==='tugas') evtTugasPanel();
+}
+
+/* ---------- Tab Tugas Event ---------- */
+function evtRenderTugas(){
+  const body = $('evtBody'); if(!body) return;
+  if(!_evt.tugasOk){ body.innerHTML = `<div class="card"><b>Tugas event belum aktif.</b><p class="small muted">${esc(_evt.errTugas||'')}</p></div>`; return; }
+  const sel = (v,l)=>`<option value="${v}"${_evt.ftstatus===v?' selected':''}>${l}</option>`;
+  let list = _evt.tugas.filter(t=>!_evt.ftstatus || t.status===_evt.ftstatus);
+  list = list.slice().sort((a,b)=> a.tanggal_kerja.localeCompare(b.tanggal_kerja) || a.id-b.id);
+  body.innerHTML = evtFilterBar().replace(/<label class="checkline"[\s\S]*?<\/label>/,'') +
+    `<div class="row" style="gap:8px;margin-bottom:8px"><div><label class="small muted">Status tugas</label><select onchange="_evt.ftstatus=this.value;evtRenderTugas()">${sel('belum','Belum selesai')}${sel('selesai','Selesai')}${sel('batal','Batal')}${sel('','Semua')}</select></div></div>` +
+    (list.length ? list.map(t=>{
+      const e = _evt.rows.find(x=>x.id===t.aa_event_id);
+      const beda = t.status==='belum' && e && (evtBeda(t,e).length || e.status_jadwal==='batal');
+      return `<div class="item" style="cursor:pointer${beda?';border-left-color:var(--red)':''}" onclick="evtTugasDetail(${t.id})">
+        <div class="row" style="justify-content:space-between;gap:6px"><div>${evtDeptTag(t.department)} <b>${esc(t.judul)}</b></div><span class="small">${beda?'⚠ jadwal berubah':''}</span></div>
+        <div class="small muted">${esc(t.event_judul)} · acara ${fdate(t.event_tanggal)} · kerja ${fdate(t.tanggal_kerja)} · ${t.pic_id?'PIC: '+esc(uname(t.pic_id)):'belum ada PIC'}</div></div>`;
+    }).join('') : '<p class="muted">Tidak ada tugas event.</p>');
+}
+
+/* ---------- Detail tugas event ---------- */
+async function evtTugasDetail(id){
+  let t, logs = [], e = null;
+  try{
+    const r = await evtQ(db.from('event_tugas').select('*').eq('id',id));
+    t = (r||[])[0]; if(!t){ toast('Tugas tidak ditemukan'); return; }
+    try{ logs = await evtQ(db.from('event_tugas_log').select('*').eq('tugas_id',id).order('id')); }catch(x){ logs = []; }
+    e = _evt.rows.find(x=>x.id===t.aa_event_id) || null;
+    if(!e && t.status==='belum'){ try{ e = (await evtAaEvents(t.event_tanggal,t.event_tanggal)).find(x=>x.id===t.aa_event_id) || null; }catch(x){ e = null; } }
+  }catch(err){ toast('Gagal: '+(err.message||err)); return; }
+  const kunci = today() > t.event_tanggal;
+  const mgr = isMgr(), pembuat = t.dibuat_oleh===me.id, spv = me.role==='spv' && me.department===t.department;
+  const anggota = me.department===t.department && ['staff','spv'].includes(me.role), pic = t.pic_id===me.id;
+  const bisaEdit = t.status==='belum' && !kunci && (mgr||pembuat||spv);
+  const bisaPic = t.status==='belum' && !kunci && (mgr||spv);
+  const bisaSelesai = t.status==='belum' && (mgr||spv||pic||(!t.pic_id && anggota));
+  const bisaBatal = t.status==='belum' && (mgr||pembuat||spv);
+  const [bg,fg,lb] = t.status==='selesai' ? ['#DCFCE7','#166534','✓ Selesai'] : (t.status==='batal' ? ['#E5E7EB','#374151','Batal'] : ['#FEF3C7','#92400E','Belum']);
+  const beda = (t.status==='belum' && e) ? evtBeda(t,e) : [];
+  const eBatal = t.status==='belum' && e && e.status_jadwal==='batal';
+  let h = `<div class="mhead"><h3>${esc(t.judul)}</h3><button onclick="closeModal()">✕</button></div>
+    <p>${evtDeptTag(t.department)} ${evtTag(lb,bg,fg)} ${evtTag(EVT_TJENIS[t.jenis]||t.jenis,'#E5E7EB','#374151')}</p>
+    <p class="small"><b>Acara:</b> ${esc(t.event_judul)} <span class="muted">(${esc(t.event_kode)})</span><br>
+    <b>Hari H:</b> ${esc(fdate(t.event_tanggal))}${t.event_jam?' · '+esc(t.event_jam):''}${t.event_lokasi?' · '+esc(t.event_lokasi):''}<br>
+    <b>Tanggal kerja:</b> ${esc(fdate(t.tanggal_kerja))}<br><b>PIC:</b> ${t.pic_id?esc(uname(t.pic_id)):'<span class="muted">belum ditunjuk</span>'}<br>
+    <b>Dibuat oleh:</b> ${esc(uname(t.dibuat_oleh))} · ${esc(evtWaktu(t.dibuat_at))}</p>
+    ${t.detail?`<pre class="small" style="white-space:pre-wrap;font-family:inherit;background:#F8FAFC;border-radius:8px;padding:8px">${esc(t.detail)}</pre>`:''}`;
+  if(eBatal) h += `<div class="card" style="border-left:4px solid var(--red)"><b>⚠ Event ini dibatalkan di AA Soft.</b><p class="small">Periksa lalu batalkan tugas bila memang tidak jadi.</p>${bisaBatal?`<button class="btn btn-ghost btn-sm" style="color:var(--red)" onclick="evtBatal(${t.id},'Event dibatalkan di AA Soft')">Batalkan tugas ini</button>`:''}</div>`;
+  else if(beda.length) h += `<div class="card" style="border-left:4px solid var(--red)"><b>⚠ Jadwal event berubah di AA Soft</b><p class="small">${beda.map(esc).join('<br>')}</p>${bisaEdit?`<button class="btn btn-teal btn-sm" onclick="evtTerimaJadwal(${t.id})">Terima jadwal baru</button>`:(t.status==='belum'&&kunci?'<span class="small muted">Hari H sudah lewat, tidak bisa diperbarui.</span>':'<span class="small muted">SPV divisi atau Manager yang memperbarui.</span>')}</div>`;
+  else if(t.status==='belum' && !e) h += `<p class="small muted">Tidak bisa membandingkan dengan AA Soft sekarang (event tidak ditemukan pada tanggal ${esc(fdate(t.event_tanggal))}; mungkin dipindah). Periksa di Jadwal Event.</p>`;
+  if(t.status==='selesai') h += `<div class="card" style="border-left:4px solid var(--green)"><b>Laporan hasil pekerjaan</b><pre class="small" style="white-space:pre-wrap;font-family:inherit">${esc(t.laporan||'-')}</pre><span class="small muted">Oleh ${esc(uname(t.selesai_oleh))} · ${esc(evtWaktu(t.selesai_at))}</span></div>
+    ${mgr?`<button class="btn btn-ghost btn-sm" onclick="evtKoreksi(${t.id})">Koreksi laporan (dengan alasan)</button>`:''}`;
+  if(t.status==='batal') h += `<p class="small"><b>Alasan batal:</b> ${esc(t.batal_alasan||'-')}</p>`;
+  if(t.status==='belum' && kunci) h += `<p class="small muted">Hari H acara sudah lewat — isi tugas terkunci. Tugas masih bisa diselesaikan (dengan laporan) atau dibatalkan.</p>`;
+  if(bisaPic){
+    const anggotaList = profilesCache.filter(p=>p.active!==false && p.department===t.department && ['staff','spv'].includes(p.role));
+    h += `<label>PIC (penanggung jawab)</label><div class="row" style="gap:6px"><select id="evPic" style="flex:1"><option value="">— belum ditunjuk —</option>${anggotaList.map(p=>`<option value="${p.id}"${t.pic_id===p.id?' selected':''}>${esc(p.name)}</option>`).join('')}</select>
+      <button class="btn btn-ghost btn-sm" onclick="evtSimpanPic(${t.id},this)">Simpan PIC</button></div>`;
+  }
+  if(bisaSelesai) h += `<label style="margin-top:10px">Laporan hasil pekerjaan <span class="small muted">(wajib, minimal 10 huruf)</span></label><textarea id="evLaporan" rows="3" placeholder="Apa yang sudah dikerjakan, hasilnya, kendala bila ada"></textarea>
+    <button class="btn btn-teal" style="margin-top:8px;width:100%" onclick="evtSelesai(${t.id},this)">✓ Selesai &amp; Kirim Laporan</button>`;
+  const aksi = [];
+  if(bisaEdit) aksi.push(`<button class="btn btn-ghost btn-sm" onclick="evtEditForm(${t.id})">✎ Edit</button>`);
+  if(bisaBatal) aksi.push(`<button class="btn btn-ghost btn-sm" style="color:var(--red)" onclick="evtBatal(${t.id})">Batalkan</button>`);
+  if(aksi.length) h += `<div class="row" style="gap:8px;margin-top:10px">${aksi.join('')}</div>`;
+  h += `<h3 style="margin-top:14px">Riwayat</h3>` + evtLogHtml(logs);
+  openModal(h);
+}
+function evtLogDetail(l){
+  const d = l.detail || {};
+  if(l.aksi==='selesai') return `Laporan: ${d.laporan||'-'}`;
+  if(l.aksi==='batal') return `Alasan: ${d.alasan||'-'}`;
+  if(l.aksi==='koreksi') return `Alasan: ${d.alasan||'-'}\nSebelum: ${d.laporan_lama||'-'}\nSesudah: ${d.laporan_baru||'-'}`;
+  if(l.aksi==='dibuat') return `${evtDeptNama(d.divisi)} · ${d.judul||''} · kerja ${d.tanggal_kerja?fdate(d.tanggal_kerja):'-'}`;
+  const nm = {judul:'Judul',detail:'Detail',divisi:'Divisi',tanggal_kerja:'Tanggal kerja',pic:'PIC',event_tanggal:'Tanggal event',event_jam:'Jam',event_lokasi:'Lokasi',event_judul:'Nama event'};
+  return Object.entries(d).map(([k,v])=>{
+    const f = x => k==='pic' ? (x?uname(x):'-') : (k==='divisi' ? evtDeptNama(x) : ((k==='tanggal_kerja'||k==='event_tanggal') && x ? fdate(x) : (x==null||x===''?'-':x)));
+    return `${nm[k]||k}: ${f(v&&v.dari)} → ${f(v&&v.ke)}`;
+  }).join('\n');
+}
+function evtLogHtml(logs){
+  if(!logs.length) return '<p class="small muted">Belum ada riwayat.</p>';
+  return logs.map(l=>`<div class="item" style="padding:8px"><div class="small"><b>${esc(EVT_AKSI[l.aksi]||l.aksi)}</b> · ${esc(l.oleh?uname(l.oleh):'sistem')} · <span class="muted">${esc(evtWaktu(l.waktu))}</span></div>
+    <div class="small muted" style="white-space:pre-wrap">${esc(evtLogDetail(l))}</div></div>`).join('');
+}
+
+/* ---------- Aksi tugas ---------- */
+async function evtSimpanPic(id, btn){
+  await evtBusy(btn, async ()=>{
+    const v = $('evPic').value || null;
+    await evtUbah(db.from('event_tugas').update({pic_id:v}).eq('id',id).select());
+    toast('PIC disimpan'); await evtSegarkan(); await evtTugasDetail(id);
+  });
+}
+async function evtSelesai(id, btn){
+  await evtBusy(btn, async ()=>{
+    const lap = ($('evLaporan').value||'').trim();
+    if(lap.length < 10) throw new Error('Laporan wajib diisi, minimal 10 huruf');
+    await evtUbah(db.from('event_tugas').update({status:'selesai', laporan:lap}).eq('id',id).select());
+    toast('Tugas selesai, laporan tersimpan'); closeModal(); await evtSegarkan();
+  });
+}
+async function evtBatal(id, alasanBawaan){
+  const a = (alasanBawaan || prompt('Alasan membatalkan tugas ini (minimal 5 huruf):') || '').trim();
+  if(!a) return;
+  if(a.length < 5){ toast('Alasan minimal 5 huruf'); return; }
+  try{
+    await evtUbah(db.from('event_tugas').update({status:'batal', batal_alasan:a}).eq('id',id).select());
+    toast('Tugas dibatalkan'); closeModal(); await evtSegarkan();
+  }catch(e){ toast('Gagal: '+(e.message||e)); }
+}
+async function evtKoreksi(id){
+  const r = await evtQ(db.from('event_tugas').select('laporan').eq('id',id)).catch(()=>null);
+  const baru = (prompt('Laporan yang benar (minimal 10 huruf):', (r&&r[0]&&r[0].laporan)||'') || '').trim();
+  if(!baru) return;
+  const alasan = (prompt('Alasan koreksi (minimal 5 huruf):') || '').trim();
+  if(!alasan) return;
+  try{
+    const {error} = await db.rpc('evt_tugas_koreksi', {p_id:id, p_laporan:baru, p_alasan:alasan});
+    if(error) throw evtErr(error);
+    toast('Laporan dikoreksi dan tercatat'); await evtTugasDetail(id);
+  }catch(e){ toast('Gagal: '+(e.message||e)); }
+}
+async function evtTerimaJadwal(id){
+  try{
+    const r = await evtQ(db.from('event_tugas').select('*').eq('id',id)); const t = r[0];
+    let e = _evt.rows.find(x=>x.id===t.aa_event_id);
+    if(!e){ toast('Event tidak ditemukan di periode yang sedang dimuat'); return; }
+    if(e.tanggal > t.event_tanggal && t.tanggal_kerja === t.event_tanggal){ /* hari H mundur: tanggal kerja tetap sah */ }
+    const upd = {event_tanggal:e.tanggal, event_jam:evtJam5(e.jam)||null, event_lokasi:e.lokasi||null, event_judul:e.institusi};
+    if(e.tanggal < t.tanggal_kerja) upd.tanggal_kerja = e.tanggal < today() ? t.tanggal_kerja : e.tanggal;
+    await evtUbah(db.from('event_tugas').update(upd).eq('id',id).select());
+    toast('Jadwal tugas diperbarui'); await evtSegarkan(); await evtTugasDetail(id);
+  }catch(err){ toast('Gagal: '+(err.message||err)); }
+}
+async function evtEditForm(id){
+  const r = await evtQ(db.from('event_tugas').select('*').eq('id',id)); const t = r[0];
+  const mgr = isMgr(), pembuat = t.dibuat_oleh===me.id;
+  const deptPilihan = t.jenis==='lainnya' ? EVT_DEPTS : (EVT_STD[t.jenis]||[t.department]);
+  openModal(`<div class="mhead"><h3>Edit Tugas</h3><button onclick="closeModal()">✕</button></div>
+    <p class="small muted">Bisa diedit sampai hari H acara (${esc(fdate(t.event_tanggal))}) lewat. Setiap perubahan tercatat di riwayat.</p>
+    <label>Judul</label><input id="eeJudul" value="${esc(t.judul)}">
+    <label>Detail</label><textarea id="eeDetail" rows="5">${esc(t.detail||'')}</textarea>
+    <label>Tanggal kerja</label><input type="date" id="eeTgl" value="${t.tanggal_kerja}" min="${today()}" max="${t.event_tanggal}">
+    <label>Divisi</label><select id="eeDept">${deptPilihan.map(d=>`<option value="${d}"${d===t.department?' selected':''}>${esc(evtDeptNama(d))}</option>`).join('')}</select>
+    ${deptPilihan.length>1?'<p class="small muted">Mengganti divisi mengosongkan PIC.</p>':''}
+    <button class="btn btn-teal" style="margin-top:12px;width:100%" onclick="evtEditSimpan(${t.id},this)">Simpan Perubahan</button>`);
+}
+async function evtEditSimpan(id, btn){
+  await evtBusy(btn, async ()=>{
+    const judul = $('eeJudul').value.trim(), tgl = $('eeTgl').value;
+    if(judul.length < 3) throw new Error('Judul minimal 3 huruf');
+    const r = await evtQ(db.from('event_tugas').select('event_tanggal,tanggal_kerja').eq('id',id)); const t = r[0];
+    if(tgl !== t.tanggal_kerja && tgl < today()) throw new Error('Tanggal kerja tidak boleh sebelum hari ini');
+    if(tgl > t.event_tanggal) throw new Error('Tanggal kerja tidak boleh setelah hari H acara');
+    await evtUbah(db.from('event_tugas').update({judul, detail:$('eeDetail').value.trim()||null, tanggal_kerja:tgl, department:$('eeDept').value}).eq('id',id).select());
+    toast('Tugas diperbarui'); closeModal(); await evtSegarkan(); await evtTugasDetail(id);
+  });
+}
+
+/* ---------- Dashboard & halaman Tugas ---------- */
+const evtTerlihat = t => isMgr() || t.department===me.department || t.dibuat_oleh===me.id;
+async function evtDashCard(){
+  const el = $('evtDash'); if(!el || me.role==='kiosk') return;
+  try{
+    const t = today(); let h = '';
+    let tg = [];
+    try{ tg = (await evtQ(db.from('event_tugas').select('*').eq('status','belum').gte('event_tanggal', evtTambahHari(t,-14)).lte('tanggal_kerja', evtTambahHari(t,3)).order('tanggal_kerja').limit(60))).filter(evtTerlihat); }catch(e){ tg = []; }
+    if(tg.length){
+      h += `<div class="card" style="border-left:4px solid #7C3AED"><h3>🎉 Tugas Event${isMgr()?'':' Divisi Anda'}</h3>` + tg.map(x=>{
+        const telat = x.tanggal_kerja < t;
+        return `<div class="item" style="cursor:pointer" onclick="evtTugasDetail(${x.id})"><div class="row" style="justify-content:space-between;gap:6px"><div>${evtDeptTag(x.department)} <b>${esc(x.judul)}</b></div>${telat?'<span class="badge" style="background:#FEE2E2;color:#B91C1C">⚠ Terlambat</span>':''}</div>
+          <div class="small muted">${esc(x.event_judul)} · kerja ${fdate(x.tanggal_kerja)} · ${x.pic_id?'PIC: '+esc(uname(x.pic_id)):'belum ada PIC'}</div></div>`;
+      }).join('') + `</div>`;
+    }
+    let ev = [];
+    try{ ev = (await evtAaEvents(t, evtTambahHari(t,1))).filter(x=>x.status_jadwal!=='batal'); }catch(e){ ev = []; }
+    if(ev.length){
+      h += `<div class="card" style="border-left:4px solid #0E7490"><h3>📅 Event Hari Ini &amp; Besok</h3>` + ev.map(x=>
+        `<div class="item" style="cursor:pointer" onclick="go('jadwalevent')"><div class="row" style="justify-content:space-between;gap:6px"><div><b>${esc(x.institusi)}</b></div><span class="small">${x.tanggal===t?'Hari ini':'Besok'}${evtJam5(x.jam)?' · '+esc(evtJam5(x.jam)):''}</span></div>
+          <div class="small muted">${x.lokasi?esc(x.lokasi)+' · ':''}${x.peserta||0} orang · ${esc(EVT_JENIS[x.jenis]||x.jenis)}</div></div>`).join('') + `</div>`;
+    }
+    const sekarang = $('evtDash'); if(sekarang) sekarang.innerHTML = h;
+  }catch(e){ /* dashboard tidak boleh terganggu */ }
+}
+async function evtTugasPanel(){
+  const el = $('tugasEvent'); if(!el) return;
+  try{
+    const tg = (await evtQ(db.from('event_tugas').select('*').eq('status','belum').order('tanggal_kerja').limit(60))).filter(evtTerlihat);
+    const sekarang = $('tugasEvent'); if(!sekarang) return;
+    sekarang.innerHTML = tg.length ? `<div class="card" style="border-left:4px solid #7C3AED"><h3>🎉 Tugas Event</h3>` + tg.map(x=>
+      `<div class="item" style="cursor:pointer" onclick="evtTugasDetail(${x.id})"><div class="row" style="justify-content:space-between;gap:6px"><div>${evtDeptTag(x.department)} <b>${esc(x.judul)}</b></div><span class="small muted">${esc(fdate(x.tanggal_kerja))}</span></div>
+        <div class="small muted">${esc(x.event_judul)} · acara ${fdate(x.event_tanggal)} · ${x.pic_id?'PIC: '+esc(uname(x.pic_id)):'belum ada PIC'}</div></div>`).join('') + `</div>` : '';
+  }catch(e){ const s = $('tugasEvent'); if(s) s.innerHTML = ''; }
+}
+async function evtCekTertunda(){
+  try{
+    if(me.role==='kiosk') return;
+    const tg = (await evtQ(db.from('event_tugas').select('id,department,dibuat_oleh,tanggal_kerja,pic_id').eq('status','belum').lte('tanggal_kerja', today()).limit(100))).filter(evtTerlihat);
+    const mine = tg.filter(x=>x.pic_id===me.id || (!x.pic_id && x.department===me.department));
+    if(mine.length) toastAntri(`Tugas Event: ${mine.length} tugas untuk Anda/divisi Anda jatuh tempo hari ini atau terlambat`);
+  }catch(e){ /* diam */ }
+}
+
 function openDrawer(){ $('drawer').classList.add('open'); $('drawerOverlay').classList.add('open'); }
 function closeDrawer(){ $('drawer').classList.remove('open'); $('drawerOverlay').classList.remove('open'); }
 function go(p){
-  const routes = {dashboard:renderDashboard,absen:renderAbsen,log:renderLog,tiket:renderTiket,pengadaan:renderPengadaan,aset:renderAset,mtc:renderMtc,lembur:renderLembur,jadwal:renderJadwal,cuti:renderCuti,rekap:renderRekap,rekapind:renderRekapIndividu,kalabsen:renderKalAbsen,treatment:renderTreatment,checklist:renderChecklist,katalog:renderKatalog,hrd:renderHrd,users:renderUsers,tugas:renderTugas,pengumuman:renderPengumuman,quiz:renderQuiz,kuishist:renderKuisHistori,dw:renderDW,disiplin:renderDisiplin,training:renderTraining};
+  const routes = {dashboard:renderDashboard,absen:renderAbsen,log:renderLog,tiket:renderTiket,pengadaan:renderPengadaan,aset:renderAset,mtc:renderMtc,lembur:renderLembur,jadwal:renderJadwal,cuti:renderCuti,rekap:renderRekap,rekapind:renderRekapIndividu,kalabsen:renderKalAbsen,treatment:renderTreatment,checklist:renderChecklist,katalog:renderKatalog,hrd:renderHrd,users:renderUsers,tugas:renderTugas,pengumuman:renderPengumuman,quiz:renderQuiz,kuishist:renderKuisHistori,dw:renderDW,disiplin:renderDisiplin,training:renderTraining,karyawan:renderKaryawan,jadwalevent:renderJadwalEvent};
   if(!routes[p]) p='dashboard'; // jaga-jaga: halaman tersimpan sudah tidak ada/tidak valid lagi
   page=p;
   try{ localStorage.setItem('lastPage', p); }catch(e){} // aman kalau localStorage diblokir browser
@@ -13169,7 +14061,7 @@ async function renderDashboard(){
   const feedByQuiz = {};
   needFeedQuizzes.forEach((qz,i)=>{ feedByQuiz[qz.id] = quizFeeds[i]; });
 
-  let h = `<h2>Dashboard · ${fdate(t)}</h2>`;
+  let h = `<h2>Dashboard · ${fdate(t)}</h2><div id="evtDash"></div>`;
 
   // Pengumuman — tampil paling atas, untuk siapa pun yang cocok target-nya
   const myAnnouncements = allAnnouncements.filter(announcementAppliesToMe);
@@ -13423,6 +14315,7 @@ async function renderDashboard(){
     h += `</div>`;
   }
   $('main').innerHTML = h;
+  evtDashCard(); // event hari ini/besok + tugas event divisi (tidak menunda dashboard)
 }
 function addDays(d,n){ const x=new Date(d+'T00:00:00'); x.setDate(x.getDate()+n); return x.toLocaleDateString('sv-SE'); }
 function lastDayOfMonth(m){ const days = new Date(Number(m.slice(0,4)), Number(m.slice(5,7)), 0).getDate(); return `${m}-${String(days).padStart(2,'0')}`; }
@@ -16073,8 +16966,9 @@ async function renderTugas(){
         ${canManage?`<button class="btn btn-ghost btn-sm" onclick="renderTaskTemplates()">🔁 Kelola Tugas Berulang</button>`:''}
         ${canManage?`<button class="btn btn-teal btn-sm" onclick="newTugasModal()">+ Buat Tugas</button>`:''}
       </div>
-    </div><div id="tugasList"></div>`;
+    </div><div id="tugasEvent"></div><div id="tugasList"></div>`;
   $('main').innerHTML = h;
+  evtTugasPanel();
   $('tgFilter').value = me.role==='spv' ? 'dept' : (canManage ? 'all' : 'mine');
   loadTugas();
 }
@@ -16201,7 +17095,9 @@ async function submitTugas(){
 async function openTugas(id){
   const [t] = await q(db.from('task_items').select('*').eq('id',id));
   const t0 = today();
-  const telat = t.status==='belum' && t.task_date < t0 && !t.ticket_id && !t.procurement_request_id && !t.maintenance_schedule_id;
+  const terkait = !!(t.ticket_id || t.procurement_request_id || t.maintenance_schedule_id);
+  const telat = t.status==='belum' && t.task_date < t0 && !terkait;
+  const bisaKelola = isMgr() || (me.role==='spv' && me.department===t.department);
   let h = `<div class="mhead"><h3>Tugas</h3><button onclick="closeModal()">✕</button></div>
     <p class="small">${t.department?deptTag(t.department):''} <b>${uname(t.staff_id)}</b><br>
     <b>Tanggal:</b> ${fdate(t.task_date)}<br><b>Pekerjaan:</b> ${esc(t.task_text)}${assignerLabel(t.created_by)?'<br><b>Dari:</b> '+esc(assignerLabel(t.created_by)):''}</p>
@@ -16210,15 +17106,68 @@ async function openTugas(id){
     ${t.maintenance_schedule_id?`<button class="btn btn-ghost btn-sm" onclick="closeModal();go('mtc')">📅 Buka Halaman Maintenance</button>`:''}
     <p><span class="badge" style="background:${t.status==='selesai'?'#DCFCE7':(telat?'#FEE2E2':'#FEF3C7')};color:${t.status==='selesai'?'#166534':(telat?'#B91C1C':'#92400E')}">${t.status==='selesai'?'✓ Selesai':(telat?'⚠ Terlambat':'Belum')}</span></p>`;
   if(t.status==='selesai'){
-    h += `<p class="small"><b>Keterangan:</b> ${esc(t.completion_note||'-')}<br><span class="muted">Selesai ${fdt(t.completed_at)}</span></p>`;
-  } else if(t.staff_id===me.id || isMgr() || (me.role==='spv' && me.department===t.department)){
-    h += `<label>Keterangan Penyelesaian</label><textarea id="tgNote" rows="2"></textarea>
-      <button class="btn btn-teal btn-sm" style="margin-top:10px" onclick="finishTugas(${t.id})">✓ Tandai Selesai</button>`;
+    h += `<div class="card" style="border-left:4px solid var(--green)"><b>Laporan hasil pekerjaan</b><pre class="small" style="white-space:pre-wrap;font-family:inherit">${esc(t.completion_note||'-')}</pre><span class="small muted">Selesai ${fdt(t.completed_at)}</span></div>`;
+    if(isMgr()) h += `<button class="btn btn-ghost btn-sm" onclick="tugasKoreksi(${t.id})">Koreksi laporan (dengan alasan)</button>`;
+  } else if(t.staff_id===me.id || bisaKelola){
+    h += `<label>Laporan hasil pekerjaan <span class="small muted">(wajib, minimal 10 huruf)</span></label><textarea id="tgNote" rows="3" placeholder="Apa yang sudah dikerjakan, hasilnya, kendala bila ada"></textarea>
+      <button class="btn btn-teal" style="margin-top:10px;width:100%" onclick="finishTugas(${t.id})">✓ Selesai &amp; Kirim Laporan</button>`;
+  }
+  if(t.status==='belum' && bisaKelola && !terkait){
+    if(t.task_date >= t0) h += `<button class="btn btn-ghost btn-sm" style="margin-top:10px" onclick="tugasEditForm(${t.id})">✎ Edit Tugas</button> <span class="small muted">bisa diedit sampai hari H (${fdate(t.task_date)}) lewat</span>`;
+    else h += `<p class="small muted" style="margin-top:10px">Hari H tugas sudah lewat, isi tugas tidak bisa diubah lagi.</p>`;
   }
   if(me.role==='owner'){
     h += `<button class="btn btn-ghost btn-sm" style="margin-top:12px;color:var(--red)" onclick="deleteTugas(${t.id})">Hapus Tugas Ini</button>`;
   }
+  h += `<div id="tgRiwayat"></div>`;
   openModal(h);
+  tugasRiwayatMuat(t.id);
+}
+const TUGAS_AKSI = {diubah:'Isi diubah', selesai:'Selesai + laporan', koreksi:'Laporan dikoreksi', dialihkan:'Dialihkan ke orang lain'};
+async function tugasRiwayatMuat(id){
+  try{
+    const {data,error} = await db.from('task_riwayat').select('*').eq('task_id',id).order('id');
+    if(error || !data || !data.length || !$('tgRiwayat')) return;   // tabel belum ada / belum ada riwayat: tidak ditampilkan
+    $('tgRiwayat').innerHTML = '<h3 style="margin-top:14px">Riwayat</h3>' + data.map(l=>{
+      const d = l.detail||{}; let ket = '';
+      if(l.aksi==='selesai') ket = 'Laporan: '+(d.laporan||'-');
+      else if(l.aksi==='koreksi') ket = `Alasan: ${d.alasan||'-'}\nSebelum: ${d.laporan_lama||'-'}\nSesudah: ${d.laporan_baru||'-'}`;
+      else if(l.aksi==='dialihkan') ket = `${d.dari?uname(d.dari):'-'} → ${d.ke?uname(d.ke):'-'}`;
+      else ket = [d.isi?`Isi: ${d.isi.dari} → ${d.isi.ke}`:'', d.tanggal?`Tanggal: ${fdate(d.tanggal.dari)} → ${fdate(d.tanggal.ke)}`:'', d.urgent?`Urgent: ${d.urgent.dari?'ya':'tidak'} → ${d.urgent.ke?'ya':'tidak'}`:''].filter(Boolean).join('\n');
+      return `<div class="item" style="padding:8px"><div class="small"><b>${esc(TUGAS_AKSI[l.aksi]||l.aksi)}</b> · ${esc(l.oleh?uname(l.oleh):'sistem')} · <span class="muted">${fdt(l.waktu)}</span></div><div class="small muted" style="white-space:pre-wrap">${esc(ket)}</div></div>`;
+    }).join('');
+  }catch(e){ /* riwayat tidak boleh mengganggu */ }
+}
+async function tugasEditForm(id){
+  const [t] = await q(db.from('task_items').select('*').eq('id',id));
+  openModal(`<div class="mhead"><h3>Edit Tugas</h3><button onclick="closeModal()">✕</button></div>
+    <p class="small muted">Untuk ${esc(uname(t.staff_id))}. Bisa diedit sampai hari H tugas lewat; perubahan tercatat di riwayat.</p>
+    <label>Jenis pekerjaan</label><textarea id="teText" rows="3">${esc(t.task_text)}</textarea>
+    <label>Tanggal</label><input type="date" id="teDate" value="${t.task_date}" min="${today()}">
+    <label class="checkline"><input type="checkbox" id="teUrgent" ${t.urgent?'checked':''}> 🔴 Urgent</label>
+    <button class="btn btn-teal" id="btnEditTugas" style="margin-top:12px;width:100%" onclick="tugasEditSimpan(${t.id})">Simpan Perubahan</button>`);
+}
+async function tugasEditSimpan(id){
+  const text = $('teText').value.trim(), tgl = $('teDate').value;
+  if(text.length < 3){ toast('Isi tugas minimal 3 huruf'); return; }
+  if(!tgl || tgl < today()){ toast('Tanggal tidak boleh sebelum hari ini'); return; }
+  const btn = $('btnEditTugas'); if(!lockBtn(btn)) return;
+  try{
+    const {data,error} = await db.from('task_items').update({task_text:text, task_date:tgl, urgent:$('teUrgent').checked}).eq('id',id).select();
+    if(error) throw error;
+    if(!data || !data.length) throw new Error('Tidak ada yang berubah. Kemungkinan Anda tidak berhak atau hari H tugas sudah lewat.');
+    toast('Tugas diperbarui'); closeModal(); if(page==='tugas') loadTugas(); if(page==='dashboard') renderDashboard();
+  }catch(e){ toast('Gagal: '+(e.message||e)); if(btn){ btn.disabled=false; btn.style.opacity=''; } }
+}
+async function tugasKoreksi(id){
+  const [t] = await q(db.from('task_items').select('completion_note').eq('id',id));
+  const baru = (prompt('Laporan yang benar (minimal 10 huruf):', t.completion_note||'') || '').trim();
+  if(!baru) return;
+  const alasan = (prompt('Alasan koreksi (minimal 5 huruf):') || '').trim();
+  if(!alasan) return;
+  const {error} = await db.rpc('task_koreksi_laporan', {p_id:id, p_laporan:baru, p_alasan:alasan});
+  if(error){ toast('Gagal: '+(/does not exist|schema cache|Could not find/i.test(error.message)?'koreksi belum aktif, jalankan opslog-event-tugas.sql':error.message)); return; }
+  toast('Laporan dikoreksi dan tercatat'); openTugas(id);
 }
 async function deleteTugas(id){
   if(!confirm('Yakin hapus tugas ini? Tidak bisa dibatalkan.')) return;
@@ -16227,8 +17176,11 @@ async function deleteTugas(id){
 }
 async function finishTugas(id){
   const note = $('tgNote').value.trim();
-  await q(db.from('task_items').update({status:'selesai', completion_note:note||null, completed_at:new Date().toISOString()}).eq('id',id));
-  toast('Tugas selesai'); closeModal(); if(page==='tugas') loadTugas(); if(page==='dashboard') renderDashboard();
+  if(note.length < 10){ toast('Laporan hasil pekerjaan wajib diisi (minimal 10 huruf)'); return; }
+  const {data,error} = await db.from('task_items').update({status:'selesai', completion_note:note, completed_at:new Date().toISOString()}).eq('id',id).select();
+  if(error){ toast('Gagal: '+error.message); return; }
+  if(!data || !data.length){ toast('Gagal: tidak ada yang berubah (mungkin Anda tidak berhak)'); return; }
+  toast('Tugas selesai, laporan tersimpan'); closeModal(); if(page==='tugas') loadTugas(); if(page==='dashboard') renderDashboard();
 }
 
 
@@ -16297,6 +17249,7 @@ async function loadDwRequests(){
   let workerQuery = db.from('dw_workers').select('*').eq('active',true);
   if(!isMgr()) workerQuery = workerQuery.eq('department', me.department);
   const [list, workers] = await Promise.all([q(reqQuery), q(workerQuery)]);
+  const hariMap = {}; try{ const x = await db.rpc('dw_orang_daftar'); if(!x.error) (x.data||[]).forEach(o=>{ hariMap[o.orang_id]=o; }); }catch(e){}  // kosong bila modul karyawan belum diaktifkan
   $('dwList').innerHTML = list.length ? list.map(r=>{
     const st = DW_STATUS[r.status];
     const myWorkers = workers.filter(w=>w.dw_request_id===r.id);
@@ -16319,7 +17272,7 @@ async function loadDwRequests(){
           </div>
           ${myWorkers.length ? myWorkers.map(w=>`<div class="item" style="margin-top:6px">
             <div class="row" style="justify-content:space-between">
-              <span>${esc(w.name)}${w.phone?' · <span class="muted small">'+esc(w.phone)+'</span>':''}</span>
+              <span>${esc(w.name)}${w.phone?' · <span class="muted small">'+esc(w.phone)+'</span>':''}${(w.orang_id && hariMap[w.orang_id]) ? ' '+karDwBadge(hariMap[w.orang_id]) : ''}</span>
               <button class="btn-sm btn-ghost" onclick="newDwDailyLogModal(${w.id},'${esc(w.name).replace(/'/g,"\\'")}')">+ Laporan Hari Ini</button>
             </div>
           </div>`).join('') : '<p class="small muted" style="margin-top:6px">Belum ada DW ditambahkan.</p>'}
@@ -16330,7 +17283,7 @@ async function loadDwRequests(){
 }
 // Dipanggil hanya untuk pengajuan yang sudah 'disetujui' -- dw_request_id
 // WAJIB ada, tidak boleh tambah DW tanpa pengajuan yang disetujui dulu.
-function newDwWorkerModal(requestId){
+function newDwWorkerModalLama(requestId){
   openModal(`<div class="mhead"><h3>Tambah DW</h3><button onclick="closeModal()">✕</button></div>
     <label>Nama</label><input id="dwwName" placeholder="nama DW">
     <label>No. HP (opsional, untuk dipanggil ulang kalau bagus)</label><input id="dwwPhone" placeholder="08xx...">
