@@ -11493,13 +11493,14 @@ async function memoSaya(){
   const ids = pen.map(p=>p.memo_id);
   const memos = ids.length ? await mq(db.from('memo').select('*').in('id', ids)) : [];
   const byId = {}; pen.forEach(p=>byId[p.memo_id]=p);
-  const perlu = memos.filter(m=>m.status==='terbit' && !byId[m.id].konfirmasi_at).sort((a,b)=>a.terbit_at<b.terbit_at?-1:1);
+  const perlu = memos.filter(m=>m.status==='terbit' && !byId[m.id].konfirmasi_at && !byId[m.id].dikecualikan_at).sort((a,b)=>a.terbit_at<b.terbit_at?-1:1);
   const sisa = memos.filter(m=>!perlu.includes(m)).sort((a,b)=>(b.terbit_at||'')<(a.terbit_at||'')?-1:1);
   const tampil = _memo.semua ? sisa : sisa.slice(0,20);
   const kartu = (m, menunggu)=>{
     const r = byId[m.id];
     const st = menunggu ? '<span class="badge" style="background:#FEE2E2;color:#B91C1C">Belum dikonfirmasi</span>'
-      : (r.konfirmasi_at ? `<span class="badge" style="background:#DCFCE7;color:#166534">✓ Dikonfirmasi ${fdt(r.konfirmasi_at)}</span>` : memoTag(m.status));
+      : (r.dikecualikan_at ? '<span class="badge" style="background:#E5E7EB;color:#374151">Dikecualikan</span>'
+        : r.konfirmasi_at ? `<span class="badge" style="background:#DCFCE7;color:#166534">✓ Dikonfirmasi ${fdt(r.konfirmasi_at)}</span>` : memoTag(m.status));
     return `<div class="item" style="cursor:pointer;${menunggu?'border-left:5px solid #DC2626':''}" onclick="memoBuka(${m.id})">
       <div style="font-weight:700">${esc(m.judul)}</div>
       <div class="small muted">${esc(m.nomor||'')} · ${m.terbit_at?fdt(m.terbit_at):''} · oleh ${esc(uname(m.pembuat))}</div>
@@ -11522,7 +11523,7 @@ async function memoBuka(id){
     try{ await mrpc('memo_buka',{p_id:id, p_pdf:false}); r = (await mq(db.from('memo_penerima').select('*').eq('memo_id', id).eq('staff_id', me.id)))[0] || r; }catch(e){ /* tampilan tetap jalan */ }
   }
   const tuju = await mq(db.from('memo_target').select('*').eq('memo_id', id));
-  const bolehPantau = isMgr() || m.pembuat===me.id;
+  const bolehPantau = isMgr() || memoBisaKeringanan() || m.pembuat===me.id;
   let banner = '';
   if(m.status==='dicabut') banner = `<div class="card" style="background:#FEE2E2"><b>Memo ini dicabut</b> ${m.dicabut_at?'· '+fdt(m.dicabut_at):''}<br><span class="small">Alasan: ${esc(m.alasan_cabut||'-')}</span></div>`;
   else if(m.status==='digantikan') banner = '<div class="card" style="background:#E0E7FF"><b>Memo ini sudah digantikan revisi yang lebih baru.</b></div>';
@@ -11530,7 +11531,8 @@ async function memoBuka(id){
   else if(m.status==='ditolak') banner = `<div class="card" style="background:#FEE2E2"><b>Ajuan ditolak</b><br><span class="small">${esc(m.catatan_putus||'')}</span></div>`;
   let aksi = '';
   if(r && m.status==='terbit'){
-    if(r.konfirmasi_at) aksi = `<div class="card" style="background:#DCFCE7"><b>✓ Anda sudah membaca dan mengerti</b><br><span class="small">${fdt(r.konfirmasi_at)}</span></div>`;
+    if(r.dikecualikan_at && !r.konfirmasi_at) aksi = `<div class="card" style="background:#F3F4F6"><b>Anda dikecualikan dari memo ini</b><br><span class="small">Tidak perlu konfirmasi dan tidak mengunci Absen Pulang. Hubungi HRD bila ini keliru.</span></div>`;
+    else if(r.konfirmasi_at) aksi = `<div class="card" style="background:#DCFCE7"><b>✓ Anda sudah membaca dan mengerti</b><br><span class="small">${fdt(r.konfirmasi_at)}</span></div>`;
     else {
       const pdfOk = !m.pdf_path || !!r.pdf_dibuka_at;
       aksi = `<div class="card" style="border:2px solid #DC2626">
@@ -11583,17 +11585,17 @@ async function memoKonfirmasi(id, btn){
 /* ---------- Tab: kelola & pantau ---------- */
 async function memoKelola(){
   let qy = db.from('memo').select('*').order('diajukan_at',{ascending:false}).limit(300);
-  if(!isMgr()) qy = qy.eq('pembuat', me.id);
+  if(!isMgr() && !memoBisaKeringanan()) qy = qy.eq('pembuat', me.id);
   const list = await mq(qy);
   const tid = list.filter(m=>m.status==='terbit').map(m=>m.id);
-  const pen = tid.length ? await pagedAll(()=>db.from('memo_penerima').select('memo_id,staff_id,konfirmasi_at').in('memo_id', tid)) : [];
-  const hit = {}; pen.forEach(p=>{ const h = hit[p.memo_id] || (hit[p.memo_id]={n:0,ok:0}); h.n++; if(p.konfirmasi_at) h.ok++; });
+  const pen = tid.length ? await pagedAll(()=>db.from('memo_penerima').select('memo_id,staff_id,konfirmasi_at,dikecualikan_at').in('memo_id', tid)) : [];
+  const hit = {}; pen.forEach(p=>{ const h = hit[p.memo_id] || (hit[p.memo_id]={n:0,ok:0,x:0}); if(p.dikecualikan_at && !p.konfirmasi_at){ h.x++; return; } h.n++; if(p.konfirmasi_at) h.ok++; });
   const kartu = m=>{
     const h = hit[m.id];
     let prog = '';
     if(m.status==='terbit' && h){
       const pct = h.n ? Math.round(100*h.ok/h.n) : 0;
-      prog = `<div class="small" style="margin-top:6px">${h.ok} dari ${h.n} sudah konfirmasi (${pct}%)</div>
+      prog = `<div class="small" style="margin-top:6px">${h.ok} dari ${h.n} sudah konfirmasi (${pct}%)${h.x?` · ${h.x} dikecualikan`:''}</div>
         <div style="height:6px;background:#E5E7EB;border-radius:4px;overflow:hidden"><div style="height:6px;width:${pct}%;background:${pct===100?'#16A34A':'#F59E0B'}"></div></div>`;
     }
     let tombol = '';
@@ -11635,19 +11637,25 @@ async function memoBatalAjuan(id, btn){
 async function memoPantau(id){
   const m = (await mq(db.from('memo').select('*').eq('id', id)))[0]; if(!m){ toast('Memo tidak ditemukan'); return; }
   const pen = await pagedAll(()=>db.from('memo_penerima').select('*').eq('memo_id', id));
-  const rows = pen.map(p=>{ const pr = profilesCache.find(x=>x.id===p.staff_id); return {...p, nama:uname(p.staff_id), dept:pr?.department||'', aktif:pr?pr.active:true}; });
+  const rows = pen.map(p=>{ const pr = profilesCache.find(x=>x.id===p.staff_id); return {...p, nama:uname(p.staff_id), dept:pr?.department||'', aktif:pr?pr.active:true, kecuali: !!p.dikecualikan_at && !p.konfirmasi_at}; });
   const stat = r => r.konfirmasi_at ? 2 : (r.dibuka_at ? 1 : 0);
   rows.sort((a,b)=>stat(a)-stat(b) || a.nama.localeCompare(b.nama));
   window._memoPantau = {m, rows};
-  const ok = rows.filter(r=>r.konfirmasi_at).length;
+  const wajib = rows.filter(r=>!r.kecuali), kecuali = rows.filter(r=>r.kecuali);
+  const ok = wajib.filter(r=>r.konfirmasi_at).length;
   const label = r => r.konfirmasi_at ? `<span class="badge" style="background:#DCFCE7;color:#166534">✓ ${fdt(r.konfirmasi_at)}</span>`
     : r.dibuka_at ? '<span class="badge" style="background:#FEF3C7;color:#92400E">Dibuka, belum konfirmasi</span>'
     : '<span class="badge" style="background:#FEE2E2;color:#B91C1C">Belum dibuka</span>';
   const bolehRingan = memoBisaKeringanan() && m.status==='terbit' && m.kunci_absen;
+  const bolehKecuali = memoBisaKeringanan() && m.status==='terbit';
+  const barisKecuali = r => `<div class="item" style="padding:8px;background:#F9FAFB">
+      <div class="row" style="justify-content:space-between;gap:6px;align-items:center"><div><b>${esc(r.nama)}</b> ${r.dept?deptTag(r.dept):''}${r.aktif?'':' <span class="small muted">(nonaktif)</span>'}</div><span class="badge" style="background:#E5E7EB;color:#374151">Dikecualikan</span></div>
+      <div class="small muted" style="margin-top:2px">${esc(r.alasan_kecuali||'-')} — oleh ${esc(uname(r.dikecualikan_oleh))}, ${fdt(r.dikecualikan_at)}</div>
+      ${bolehKecuali ? `<div class="row" style="gap:6px;margin-top:4px;flex-wrap:wrap"><button class="btn-sm btn-ghost" onclick="memoKecualiModal('${r.staff_id}',${m.id},false,true)">Pulihkan di memo ini</button><button class="btn-sm btn-ghost" onclick="memoKecualiModal('${r.staff_id}',${m.id},true,true)">Pulihkan di SEMUA memo</button></div>`:''}</div>`;
   openModal(`<div class="mhead"><h3>${esc(m.nomor||'Memo')}</h3><button onclick="closeModal()">✕</button></div>
     <div style="font-weight:800">${esc(m.judul)}</div>
     <div style="margin:4px 0 8px">${memoTag(m.status)} ${memoBadgeTingkat(m)}</div>
-    <div class="small"><b>${ok}</b> dari <b>${rows.length}</b> sudah konfirmasi${rows.length-ok?` · <b style="color:#B91C1C">${rows.length-ok} belum</b>`:''}</div>
+    <div class="small"><b>${ok}</b> dari <b>${wajib.length}</b> sudah konfirmasi${wajib.length-ok?` · <b style="color:#B91C1C">${wajib.length-ok} belum</b>`:''}${kecuali.length?` · <span class="muted">${kecuali.length} dikecualikan</span>`:''}</div>
     <div class="row" style="gap:6px;margin:8px 0;flex-wrap:wrap">
       <button class="btn-sm btn-ghost" onclick="memoBuka(${m.id})">Lihat isi memo</button>
       <button class="btn-sm btn-ghost" onclick="memoSalinPengingat()">Salin pengingat WhatsApp</button>
@@ -11655,13 +11663,43 @@ async function memoPantau(id){
       ${m.status==='terbit' && (isMgr() || m.pembuat===me.id) ? `<button class="btn-sm btn-ghost" onclick="closeModal();memoForm(${m.id})">Revisi</button>`:''}
       ${m.status==='terbit' && isMgr() ? `<button class="btn-sm btn-ghost" style="color:#B91C1C" onclick="memoCabut(${m.id})">Cabut</button>`:''}
     </div>
-    <div style="max-height:52vh;overflow:auto">${rows.map(r=>`<div class="item" style="padding:8px">
+    <div style="max-height:52vh;overflow:auto">${wajib.map(r=>`<div class="item" style="padding:8px">
       <div class="row" style="justify-content:space-between;gap:6px;align-items:center"><div><b>${esc(r.nama)}</b> ${r.dept?deptTag(r.dept):''}${r.aktif?'':' <span class="small muted">(nonaktif)</span>'}</div>${label(r)}</div>
-      ${bolehRingan && !r.konfirmasi_at ? `<button class="btn-sm btn-ghost" style="margin-top:4px" onclick="memoKeringananModal('${r.staff_id}')">Beri keringanan pulang hari ini</button>`:''}</div>`).join('')}</div>`);
+      ${!r.konfirmasi_at && (bolehRingan || (bolehKecuali && r.staff_id!==me.id)) ? `<div class="row" style="gap:6px;margin-top:4px;flex-wrap:wrap">
+        ${bolehRingan ? `<button class="btn-sm btn-ghost" onclick="memoKeringananModal('${r.staff_id}')">Beri keringanan pulang hari ini</button>`:''}
+        ${bolehKecuali && r.staff_id!==me.id ? `<button class="btn-sm btn-ghost" onclick="memoKecualiModal('${r.staff_id}',${m.id},false,false)">Kecualikan dari memo ini</button><button class="btn-sm btn-ghost" style="color:#B91C1C" onclick="memoKecualiModal('${r.staff_id}',${m.id},true,false)">Kecualikan dari SEMUA memo</button>`:''}</div>`:''}</div>`).join('')}
+      ${kecuali.length ? `<h4 style="margin:12px 0 6px;color:#6B7280">Dikecualikan · ${kecuali.length}</h4>${kecuali.map(barisKecuali).join('')}`:''}</div>`);
+}
+/* ---------- Kecualikan / pulihkan penerima (karyawan keluar tanpa kabar, dll.) ---------- */
+function memoKecualiModal(staffId, memoId, semua, pulih){
+  const nama = uname(staffId);
+  const judul = pulih ? 'Pulihkan penerima memo' : 'Kecualikan dari memo';
+  const info = pulih
+    ? (semua ? `<b>${esc(nama)}</b> akan kembali menjadi penerima wajib di <b>semua memo terbit</b> yang tadinya dikecualikan. Kunci Absen Pulang berlaku lagi bila ia belum konfirmasi.`
+             : `<b>${esc(nama)}</b> kembali menjadi penerima wajib memo ini. Kunci Absen Pulang berlaku lagi bila ia belum konfirmasi.`)
+    : (semua ? `<b>${esc(nama)}</b> akan dikecualikan dari <b>semua memo yang sedang terbit</b> dan belum ia konfirmasi. Memo yang sudah ia konfirmasi tidak berubah. Memo yang terbit setelah ini tetap mengirim ke dia, kecuali ia dinonaktifkan.`
+             : `<b>${esc(nama)}</b> dikecualikan hanya dari memo ini. Ia tidak dihitung di rekap, tidak terkunci Absen Pulang, dan tidak bisa mengonfirmasinya.`);
+  openModal(`<div class="mhead"><h3>${judul}</h3><button onclick="closeModal()">✕</button></div>
+    <p>${info}</p>
+    <label>Alasan (wajib, minimal 5 karakter)</label><input id="kcAlasan" maxlength="200" placeholder="${pulih?'mis. ternyata masih bekerja':'mis. keluar tanpa kabar sejak 3 Jan'}">
+    <p class="small muted">Tidak ada data yang dihapus. Kejadian ini tercatat atas nama Anda dan bisa dipulihkan.</p>
+    <button class="btn ${pulih?'btn-teal':'btn-navy'}" style="width:100%;margin-top:10px" onclick="memoKecualiSimpan('${staffId}',${memoId},${!!semua},${!!pulih},this)">${pulih?'Pulihkan':'Kecualikan'}</button>`);
+}
+async function memoKecualiSimpan(staffId, memoId, semua, pulih, btn){
+  const alasan = (($('kcAlasan')||{}).value||'').trim();
+  if(alasan.length<5){ toast('Alasan minimal 5 karakter'); return; }
+  if(!lockBtn(btn)) return;
+  try{
+    const fn = (pulih?'memo_pulihkan':'memo_kecualikan') + (semua?'_semua':'');
+    const arg = semua ? {p_staff:staffId, p_alasan:alasan} : {p_memo:memoId, p_staff:staffId, p_alasan:alasan};
+    const n = await mrpc(fn, arg);
+    toast(semua ? `${pulih?'Dipulihkan':'Dikecualikan'} di ${n||0} memo` : (pulih?'Dipulihkan':'Dikecualikan'));
+    await memoSegarkan(); await memoPantau(memoId);
+  }catch(e){ toast(memoErr(e)); if(btn){ btn.disabled=false; btn.style.opacity=''; } }
 }
 function memoSalinPengingat(){
   const {m, rows} = window._memoPantau || {}; if(!m) return;
-  const belum = rows.filter(r=>!r.konfirmasi_at && r.aktif);
+  const belum = rows.filter(r=>!r.konfirmasi_at && !r.kecuali && r.aktif);
   const teks = `*PENGINGAT MEMO INTERNAL*\n${m.nomor||''} — ${m.judul}\n\nYang belum membaca dan mengonfirmasi di aplikasi Opslog (menu Memo Internal):\n`+belum.map((r,i)=>`${i+1}. ${r.nama}`).join('\n')+`\n\nMohon segera dibuka dan dikonfirmasi.`;
   const ok = ()=>toast(belum.length?'Teks pengingat disalin — tempel ke WhatsApp':'Semua sudah konfirmasi');
   if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(teks).then(ok, ()=>{ window.prompt('Salin teks ini:', teks); });
@@ -11670,8 +11708,8 @@ function memoSalinPengingat(){
 function memoUnduhCsv(){
   const {m, rows} = window._memoPantau || {}; if(!m) return;
   const c = s=>'"'+String(s??'').replace(/"/g,'""')+'"';
-  const lines = [['Nomor','Judul','Nama','Departemen','Dibuka','Dikonfirmasi'].map(c).join(',')]
-    .concat(rows.map(r=>[m.nomor,m.judul,r.nama,r.dept,r.dibuka_at||'',r.konfirmasi_at||''].map(c).join(',')));
+  const lines = [['Nomor','Judul','Nama','Departemen','Dibuka','Dikonfirmasi','Dikecualikan','Alasan dikecualikan'].map(c).join(',')]
+    .concat(rows.map(r=>[m.nomor,m.judul,r.nama,r.dept,r.dibuka_at||'',r.konfirmasi_at||'',r.kecuali?r.dikecualikan_at:'',r.kecuali?(r.alasan_kecuali||''):''].map(c).join(',')));
   const blob = new Blob(['\ufeff'+lines.join('\n')], {type:'text/csv;charset=utf-8'});
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
   a.download = 'konfirmasi-'+String(m.nomor||m.id).replace(/[^A-Za-z0-9]+/g,'-')+'.csv'; document.body.appendChild(a); a.click(); a.remove();
