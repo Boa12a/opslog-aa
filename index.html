@@ -13905,6 +13905,34 @@ const ABSEN_TYPES = {
 };
 // Cek status "sesi terbuka" staff saat ini -- dipakai untuk membatasi pilihan
 // di dropdown Absen supaya tidak bisa Absen Datang dobel / lompat urutan.
+// Saran shift dari jam scan Absen Datang. Shift dianggap cocok bila jam sekarang berada
+// di dalam jendela shift, atau paling lama 60 menit sebelum shift mulai (datang lebih awal).
+// Dari yang cocok dipilih shift yang jam mulainya paling dekat. Mengembalikan id shift, atau null.
+function menitDariJam(t){ const a=String(t||'').split(':'); return (+a[0])*60+(+a[1]||0); }
+function shiftSaran(shifts, now){
+  now = now || new Date();
+  const nm = now.getHours()*60 + now.getMinutes(), TOL = 60;
+  let best=null, bestJarak=Infinity, bestCocok=false;
+  (shifts||[]).forEach(sh=>{
+    if(!sh.start_time || !sh.end_time) return;
+    const st=menitDariJam(sh.start_time), en=menitDariJam(sh.end_time);
+    const dur=(((en-st)%1440)+1440)%1440; if(!dur) return;
+    const rel=(((nm-st)%1440)+1440)%1440;        // menit sejak shift mulai
+    const sebelum=1440-rel;                       // menit sampai shift mulai
+    const cocok = rel<dur || sebelum<=TOL;
+    const jarak = Math.min(rel, sebelum);
+    if((cocok && !bestCocok) || (cocok===bestCocok && jarak<bestJarak)){ best=sh.id; bestJarak=jarak; bestCocok=cocok; }
+  });
+  return best;
+}
+// Serah Terima security = per orang yang pulang: harus dibuat penjaga itu sendiri sejak
+// Absen Datang sesi yang sedang ditutup, apa pun tanggal/shift yang dipilih di Log Harian.
+async function handoverSaya(gate){
+  if(!gate || !gate.openKehadiranSince) return false;
+  const r = await q(db.from('shift_handovers').select('id').eq('department','SEC')
+    .eq('outgoing_by', me.id).gte('created_at', gate.openKehadiranSince).limit(1));
+  return r.length>0;
+}
 async function absenGateState(){
   const t0 = today();
   const [lastK, lastT] = await Promise.all([
@@ -13985,15 +14013,13 @@ async function renderAbsen(){
   // Security wajib isi Serah Terima sebelum bisa Absen Pulang -- kasih tahu
   // dari awal (bukan cuma nunggu ditolak pas scan) supaya tidak kaget.
   if(me.department==='SEC' && gate.openKehadiranToday){
-    let hoQuery = db.from('shift_handovers').select('id').eq('department','SEC').eq('log_date', gate.openKehadiranDate);
-    hoQuery = gate.openKehadiranShiftId ? hoQuery.eq('shift_id', gate.openKehadiranShiftId) : hoQuery.is('shift_id', null);
-    q(hoQuery).then(hoCheck=>{
+    handoverSaya(gate).then(ada=>{
       const el = $('handoverWarning'); if(!el) return;
-      if(!hoCheck.length){
+      if(!ada){
         el.innerHTML = `<p class="small" style="background:#FEE2E2;color:#B91C1C;padding:10px;border-radius:8px;font-weight:700;margin-top:6px">
-          📋 Serah Terima shift ini belum diisi — wajib diisi dulu di menu <b>Log Harian</b> sebelum bisa Absen Pulang.</p>`;
+          📋 Anda belum mengisi Serah Terima untuk sesi ini — wajib diisi dulu di menu <b>Log Harian</b> (tombol Serah Terima Shift Ini) sebelum bisa Absen Pulang.</p>`;
       }
-    });
+    }).catch(()=>{});
   }
   // GPS WAJIB aktif untuk bisa Absen -- kalau gagal dapat lokasi sama sekali
   // (GPS mati/izin ditolak/dll), tombol scan dikunci total sampai beres.
@@ -14017,7 +14043,10 @@ async function loadAbsenExtra(){
   if(type.kategori==='kehadiran' && type.fase==='mulai' && me.department){
     const shifts = await q(db.from('shifts').select('*').eq('department',me.department).eq('active',true).order('sort_order'));
     if(shifts.length){
-      h += `<label>Shift</label><select id="abShift">${shifts.map(s=>`<option value="${s.id}">${esc(s.shift_name)}</option>`).join('')}</select>`;
+      const saran = shiftSaran(shifts), sSaran = shifts.find(x=>x.id===saran);
+      const jamS = x=>x.start_time?` (${x.start_time.slice(0,5)}–${x.end_time?x.end_time.slice(0,5):'?'})`:'';
+      h += `<label>Shift</label><select id="abShift">${shifts.map(s=>`<option value="${s.id}"${s.id===saran?' selected':''}>${esc(s.shift_name)}${jamS(s)}</option>`).join('')}</select>`;
+      if(sSaran) h += `<p class="small muted" style="margin-top:4px">Disarankan dari jam sekarang: <b>${esc(sSaran.shift_name)}${jamS(sSaran)}</b>. Ganti hanya bila Anda memang menggantikan shift lain — pilihan ini dipakai untuk catatan jam kerja dan checklist.</p>`;
     }
   }
   if(type.kategori==='treatment'){
@@ -14156,15 +14185,11 @@ async function submitAttendance(tokenId){
     absenGagal('Masih ada sesi Treatment yang belum Selesai'); return;
   }
 
-  // WAJIB Serah Terima dulu untuk Security -- semua Security (SPV & staff)
-  // tidak bisa Absen Pulang sebelum ada catatan Serah Terima untuk shift &
-  // tanggal sesi kehadiran yang sedang ditutup ini.
+  // WAJIB Serah Terima dulu untuk Security -- semua Security (SPV & staff) tidak bisa
+  // Absen Pulang sebelum IA sendiri mengisi Serah Terima sejak Absen Datang sesi ini.
   if(type.kategori==='kehadiran' && type.fase==='selesai' && me.department==='SEC'){
-    let hoQuery = db.from('shift_handovers').select('id').eq('department','SEC').eq('log_date', gate.openKehadiranDate);
-    hoQuery = gate.openKehadiranShiftId ? hoQuery.eq('shift_id', gate.openKehadiranShiftId) : hoQuery.is('shift_id', null);
-    const hoCheck = await q(hoQuery);
-    if(!hoCheck.length){
-      absenGagal('Absen Pulang ditolak — isi Serah Terima Shift dulu di menu Log Harian sebelum pulang.'); return;
+    if(!(await handoverSaya(gate))){
+      absenGagal('Absen Pulang ditolak — Anda belum mengisi Serah Terima. Isi dulu di menu Log Harian (Serah Terima Shift Ini), lalu scan lagi.'); return;
     }
   }
 
@@ -15615,9 +15640,20 @@ async function ackHandover(id){
   await q(db.from('shift_handovers').update({acknowledged_by:me.id, acknowledged_at:new Date().toISOString()}).eq('id',id));
   toast('Serah terima dikonfirmasi'); loadLogForm();
 }
-function handoverModal(dept, logDate, shiftId){
+async function handoverModal(dept, logDate, shiftId){
+  // Security: serah terima dicatat untuk SESI absen yang sedang berjalan (tanggal & shift
+  // dari Absen Datang), bukan tanggal/shift yang kebetulan terpilih di layar Log Harian.
+  let infoSesi = '';
+  if(dept==='SEC' && me.department==='SEC'){
+    try{
+      const g = await absenGateState();
+      if(g.openKehadiranToday){ logDate = g.openKehadiranDate; shiftId = g.openKehadiranShiftId;
+        const sh = window._logShifts && shiftId ? window._logShifts.find(x=>x.id===shiftId) : null;
+        infoSesi = `<p class="small" style="background:#ECFDF5;padding:8px;border-radius:8px;margin:6px 0">Dicatat untuk sesi Anda: <b>${sh?esc(sh.shift_name)+' · ':''}${fdate(logDate)}</b></p>`; }
+    }catch(e){ console.error(e); }
+  }
   const shiftLabel = window._logShifts && shiftId ? (window._logShifts.find(s=>s.id===shiftId)?.shift_name || '') : '';
-  openModal(`<div class="mhead"><h3>Serah Terima Shift${shiftLabel?' — '+esc(shiftLabel):''}</h3><button onclick="closeModal()">✕</button></div>
+  openModal(`<div class="mhead"><h3>Serah Terima Shift${shiftLabel?' — '+esc(shiftLabel):''}</h3><button onclick="closeModal()">✕</button></div>${infoSesi}
     <label>Kondisi Saat Serah Terima</label><textarea id="hoNotes" rows="3" placeholder="kondisi umum saat shift ini berakhir..."></textarea>
     <label>Pekerjaan yang Masih Menggantung untuk Shift Berikutnya</label><textarea id="hoPending" rows="3"></textarea>
     <button class="btn btn-teal" style="margin-top:14px;width:100%" onclick="submitHandover('${dept}','${logDate}',${shiftId||'null'})">Simpan Serah Terima</button>`);
